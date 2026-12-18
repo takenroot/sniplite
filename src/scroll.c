@@ -95,7 +95,7 @@ static struct {
     Binding save;
     HWND target;      /* the window under the region's center: occlusion reference */
     DWORD target_pid;
-    uint64_t settle;  /* no grab before this tick: the page is still moving */
+    bool moving;      /* frames kept changing: the page is matched once it settles */
 } L;
 static unsigned begun; /* long screenshots so far: one that waited for a dialog can tell whether it is still the one */
 
@@ -139,15 +139,18 @@ static inline Slot *slot_of(uint32_t key)
 }
 
 static int dbg_most, dbg_next; static char dbg_path;
-/* Where on the canvas this frame's top row is; false when it cannot be told. */
-static bool place(int *at)
+/* Where on the canvas this frame's top row is; false when it cannot be told.
+ * Rows identical to ref (the previous frame, or the canvas at the current
+ * position past a smooth-scroll animation) did not move and cast no votes;
+ * ref holds ref_rows rows, anything beyond counts as moved. */
+static bool place(int *at, const uint32_t *ref, int ref_rows)
 {
     int h = L.h, base = L.pos - h, nbin = 2 * h + 1;
     int lo = MAXI(L.pos - h, 0), hi = MINI(L.pos + 2 * h, L.rows);
     memset(L.vote, 0, (size_t)nbin * sizeof(int));
     for (int s = 0; s < STRIPS; s++) {
         int y = 0;
-        while (y < h && L.fhash[(size_t)y * STRIPS + s] == L.phash[(size_t)y * STRIPS + s])
+        while (y < h && y < ref_rows && L.fhash[(size_t)y * STRIPS + s] == ref[(size_t)y * STRIPS + s])
             y++;
         if (y == h)
             continue; /* a stationary strip casts no votes */
@@ -162,8 +165,8 @@ static bool place(int *at)
         }
         for (; y < h; y++) {
             uint32_t key = L.fhash[(size_t)y * STRIPS + s];
-            if (key == L.phash[(size_t)y * STRIPS + s])
-                continue; /* as in the frame before: it did not move, so it says nothing about where */
+            if (y < ref_rows && key == ref[(size_t)y * STRIPS + s])
+                continue; /* it did not move, so it says nothing about where */
             const Slot *e = slot_of(key);
             if (!e->key || e->n > 3)
                 continue; /* not on the canvas here, or everywhere on it */
@@ -496,8 +499,9 @@ static void view_paint(HWND h)
 }
 
 /* Join within the overlap, away from either viewport edge. Fixed full-width
- * headers and footers further restrict which rows both frames saw cleanly. */
-static bool extend_frame(int at)
+ * headers and footers — the rows identical to ref — further restrict which
+ * rows both observations saw cleanly. */
+static bool extend_frame(int at, const uint32_t *ref, int ref_rows)
 {
     bool above = at < 0;
     int delta = above ? -at : at + L.h - L.rows;
@@ -506,11 +510,11 @@ static bool extend_frame(int at)
     int overlap = L.h - delta, top = 0, bottom = 0;
     if (overlap <= 0)
         return false;
-    while (top < overlap && !memcmp(L.fhash + (size_t)top * STRIPS, L.phash + (size_t)top * STRIPS, STRIPS * 4))
+    while (top < overlap && top < ref_rows && !memcmp(L.fhash + (size_t)top * STRIPS, ref + (size_t)top * STRIPS, STRIPS * 4))
         ++top;
     while (bottom < overlap - top) {
         size_t i = (size_t)(L.h - 1 - bottom) * STRIPS;
-        if (memcmp(L.fhash + i, L.phash + i, STRIPS * 4))
+        if (L.h - 1 - bottom >= ref_rows || memcmp(L.fhash + i, ref + i, STRIPS * 4))
             break;
         ++bottom;
     }
@@ -541,12 +545,28 @@ static bool stitch_frame(void)
         store_rows(0, 0, L.h);
         L.first = false;
     } else if (!memcmp(L.fhash, L.phash, (size_t)L.h * STRIPS * 4)) {
-        return false;
-    } else {
+        /* Smooth scrolling renders mid-animation frames at fractional offsets,
+         * whose pixels never hash-match the canvas. Only the settled frame is
+         * worth placing, and it equals the frame before: catch the moment the
+         * page stops moving and place it against the canvas position. */
+        if (!L.moving)
+            return false;
+        L.moving = false;
         int at, old_pos = L.pos, origin = L.first_row;
-        L.lost = !place(&at);
+        L.lost = !place(&at, L.chash + (size_t)L.pos * STRIPS, L.rows - L.pos);
         if (!L.lost && at != old_pos) {
-            if (extend_frame(at)) {
+            if (extend_frame(at, L.chash + (size_t)L.pos * STRIPS, L.rows - L.pos)) {
+                L.pos = CLAMPI(at + origin - L.first_row, 0, L.rows - L.h);
+            } else {
+                L.lost = true;
+            }
+        }
+    } else {
+        L.moving = true;
+        int at, old_pos = L.pos, origin = L.first_row;
+        L.lost = !place(&at, L.phash, L.h);
+        if (!L.lost && at != old_pos) {
+            if (extend_frame(at, L.phash, L.h)) {
                 L.pos = CLAMPI(at + origin - L.first_row, 0, L.rows - L.h);
             } else {
                 L.lost = true;
@@ -628,9 +648,6 @@ static void tick(void)
             return;
         reading_end();
     }
-    if (L.settle && GetTickCount64() < L.settle)
-        return; /* the page is still easing into its new place */
-    L.settle = 0;
     bool was_first = L.first, was_lost = L.lost;
     int rows = L.rows, pos = L.pos;
     L.grab_failed = !grab();
