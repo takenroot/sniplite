@@ -914,6 +914,7 @@ static DWORD WINAPI rec_worker(void *arg)
     if (WaitForSingleObject(R.stop_ev, 0) == WAIT_OBJECT_0 ||
         InterlockedCompareExchange(&R.opt_discard, 0, 0) != 0 ||
         !recording_temp(R.out_path, fmt_ext(R.format), R.temp_path, COUNTOF(R.temp_path))) {
+        rec_log(L"temp", HRESULT_FROM_WIN32(GetLastError()));
         PostMessageW(R.bar, REC_WM_DONE, FALSE, 0);
         return 0;
     }

@@ -55,7 +55,6 @@ static const GUID k_enc_threads = {0xb0c8bf60, 0x16f7, 0x4951, {0xa3, 0x0b, 0x1d
 static const GUID k_rw_hw_transforms = {0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0}};
 static const GUID k_sw_disable_throttle = {0x08b845d8, 0x2b74, 0x4afe, {0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f}};
 
-static const GUID k_mt_max_keyframe_spacing = {0xc16eb52b, 0x73a1, 0x476f, {0x8d, 0x62, 0x83, 0x9d, 0x6a, 0x02, 0x06, 0x52}};
 static const GUID k_mt_video = {0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_fmt_h264 = {0x34363248, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_fmt_wmv3 = {0x33564d57, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
@@ -202,8 +201,20 @@ void rec_log(const WCHAR *stage, HRESULT hr)
 {
     WCHAR path[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"SNIPLITE_RECORD_LOG", path, COUNTOF(path));
-    if (!n || n >= COUNTOF(path))
-        return;
+    if (!n || n >= COUNTOF(path)) {
+        /* No variable: keep the log next to the program, so a failed
+         * recording leaves something to look at. */
+        n = GetModuleFileNameW(NULL, path, COUNTOF(path));
+        if (!n || n >= COUNTOF(path) - 20)
+            return;
+        WCHAR *slash = NULL;
+        for (WCHAR *p = path; *p; p++)
+            if (*p == L'\\' || *p == L'/')
+                slash = p;
+        if (!slash)
+            return;
+        lstrcpyW(slash + 1, L"sniplite-rec.log");
+    }
     HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return;
@@ -1279,14 +1290,14 @@ static HRESULT rec_set_video_input(Rec *r, IMFMediaType *in)
     return IMFSinkWriter_SetInputMediaType(r->writer, r->vstream, in, NULL);
 }
 
-static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options, bool with_audio)
+static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options, bool with_audio, bool hw)
 {
     int fps = r->fps;
     IMFAttributes *attrs = NULL;
     IMFMediaType *vout = NULL, *vin = NULL, *aout = NULL, *ain = NULL;
     if (r->create_attributes && SUCCEEDED(r->create_attributes(&attrs, 2))) {
         /* The OS software H.264 encoder is more consistent across players than vendor MFTs. */
-        IMFAttributes_SetUINT32(attrs, &k_rw_hw_transforms, 0);
+        IMFAttributes_SetUINT32(attrs, &k_rw_hw_transforms, hw ? 1 : 0);
         IMFAttributes_SetUINT32(attrs, &k_sw_disable_throttle, 1);
     }
     HRESULT hr = r->create_writer(path, NULL, attrs, &r->writer);
@@ -1308,8 +1319,6 @@ static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options
     IMFMediaType_SetUINT64(vout, &k_mt_par, (1ULL << 32) | 1);
     IMFMediaType_SetUINT32(vout, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
     IMFMediaType_SetUINT32(vout, &k_mt_nominal_range, MFNominalRange_16_235);
-    if (r->format == REC_FORMAT_MP4)
-        IMFMediaType_SetUINT64(vout, &k_mt_max_keyframe_spacing, 20000000ULL); /* 2 s */
     hr = IMFSinkWriter_AddStream(r->writer, vout, &r->vstream);
     if (FAILED(hr))
         goto done;
@@ -1537,7 +1546,7 @@ static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks,
         } else {
             pixels = screen_pixels(r, map.pData, (int)map.RowPitch);
         }
-        if (cursor->hCursor || clicks || (gif && (pixels.dx != 1 || pixels.dy != r->out_w))) {
+        if (cursor->hCursor || clicks || trail || (gif && (pixels.dx != 1 || pixels.dy != r->out_w))) {
             if (!r->scratch)
                 r->scratch = mem_alloc((size_t)r->out_w * r->out_h * sizeof *r->scratch);
             if (!r->scratch) {
@@ -1670,8 +1679,10 @@ static HRESULT rec_open(Rec *r, const RecParams *p)
     r->mon = MonitorFromRect(&p->region, MONITOR_DEFAULTTONEAREST);
     r->region = p->region;
     hr = rec_open_capture(r);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        rec_log(L"capture", hr);
         return hr;
+    }
 
     if (r->format == REC_FORMAT_GIF && (r->out_w > 65535 || r->out_h > 65535))
         return E_INVALIDARG;
@@ -1690,13 +1701,27 @@ static HRESULT rec_open(Rec *r, const RecParams *p)
     bool want_aud = r->format == REC_FORMAT_MP4 && rec_aud_open(r, p->audio);
     RecOptions opts = p->options;
     opts.fps = r->fps;
-    hr = rec_open_writer_try(r, p->path, opts, want_aud);
+    hr = rec_open_writer_try(r, p->path, opts, want_aud, false);
+    if (FAILED(hr)) {
+        /* A machine without the OS software encoder still has vendor MFTs. */
+        rec_log(L"open-sw", hr);
+        DeleteFileW(p->path);
+        hr = rec_open_writer_try(r, p->path, opts, want_aud, true);
+    }
     if (FAILED(hr) && want_aud) {
+        rec_log(L"open-audio", hr);
         rec_aud_src_close(&r->aud_sys);
         rec_aud_src_close(&r->aud_mic);
         DeleteFileW(p->path);
-        hr = rec_open_writer_try(r, p->path, opts, false);
+        hr = rec_open_writer_try(r, p->path, opts, false, false);
+        if (FAILED(hr)) {
+            rec_log(L"open-sw-mute", hr);
+            DeleteFileW(p->path);
+            hr = rec_open_writer_try(r, p->path, opts, false, true);
+        }
     }
+    if (FAILED(hr))
+        rec_log(L"open", hr);
     return hr;
 }
 

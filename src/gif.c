@@ -661,8 +661,8 @@ bool gif_patch_delay(Gif *g, int delay_cs)
 {
     for (int i = 0; i + 8 <= g->n; i++) {
         if (g->buf[i] == 0x21 && g->buf[i + 1] == 0xF9 && g->buf[i + 2] == 0x04) {
-            g->buf[i + 6] = (uint8_t)(delay_cs & 255);
-            g->buf[i + 7] = (uint8_t)((delay_cs >> 8) & 255);
+            g->buf[i + 4] = (uint8_t)(delay_cs & 255);
+            g->buf[i + 5] = (uint8_t)((delay_cs >> 8) & 255);
             return true;
         }
     }

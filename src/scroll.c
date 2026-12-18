@@ -340,6 +340,22 @@ static bool grab(void)
     return shot_grab_live(&L.shot, L.rc.left, L.rc.top, SRCCOPY | CAPTUREBLT);
 }
 
+/* The region must still show the window being captured: a foreign window over
+ * its center would otherwise be scrolled and stitched into the canvas. */
+static bool region_occluded(void)
+{
+    if (!L.target)
+        return false; /* no known target: capture whatever is there */
+    POINT mid = {L.rc.left + (L.rc.right - L.rc.left) / 2, L.rc.top + (L.rc.bottom - L.rc.top) / 2};
+    HWND w = WindowFromPoint(mid);
+    if (!w)
+        return false;
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId())
+        return false; /* our frame, bar or preview */
+    return GetAncestor(w, GA_ROOT) != L.target;
+}
+
 /* ---- the windows ---- */
 
 static void bar_text(WCHAR *t, int cap, uint32_t *color)
@@ -741,7 +757,18 @@ static void tick(void)
     bool was_first = L.first, was_lost = L.lost;
     int rows = L.rows, pos = L.pos;
     L.grab_failed = !grab();
-    if (L.grab_failed || !stitch_frame()) {
+    bool occluded = !L.grab_failed && region_occluded();
+    if (occluded) {
+        if (L.auto_on)
+            auto_stop(false, false);
+        if (!L.lost) {
+            L.lost = true;
+            InvalidateRect(L.bar, NULL, FALSE);
+            if (L.view)
+                InvalidateRect(L.view, NULL, FALSE);
+        }
+    }
+    if (L.grab_failed || occluded || !stitch_frame()) {
         if (++L.quiet == 12 && !L.auto_on)
             SetTimer(L.bar, TIMER_GRAB, TICK_QUIET_MS, NULL);
         return;
