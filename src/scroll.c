@@ -46,7 +46,6 @@
 #define TIMER_GRAB 1
 #define TIMER_AUTO 2
 #define AUTO_STEP_MS 1100     /* a wheel step, then time for the page to settle */
-#define AUTO_SETTLE_MS 800
 #define HK_CANCEL 1
 #define HK_DONE 2
 #define HK_SAVE 3
@@ -216,6 +215,10 @@ static bool place(int *at)
      * the best one there. */
     if (L.auto_on && most >= MAXI(16, need / 2) && most > next && best >= 0 && base + best > L.pos)
         clear = true;
+    /* A narrow text column or wide margins can produce fewer than h/8 votes;
+     * a decisive winner is still a valid placement. */
+    if (!clear && best >= 0 && most >= 12 && most >= 4 * next)
+        clear = true;
     if (clear) {
         *at = base + best;
         return true;
@@ -231,7 +234,9 @@ static bool place(int *at)
         all += STRIPS;
     }
     *at = L.pos;
-    return all && same * 4 >= all;
+    /* Blank margins and fixed chrome match at the old position even after a
+     * large jump. Only treat the frame as unmoved when nearly all rows agree. */
+    return all && same * 8 >= all * 7;
 }
 
 /* Preview rows are anchored to the original document coordinates, so prepending
@@ -765,7 +770,7 @@ static bool auto_wheel(void)
             return false;
     }
     /* Small steps: consecutive frames need enough rows in common to stitch them. */
-    int notches = CLAMPI(L.h / 300, 2, 4);
+    int notches = CLAMPI(L.h / 500, 1, 2);
     INPUT in = {0};
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_WHEEL;
@@ -808,7 +813,9 @@ static void auto_step(void)
         return;
     }
     L.auto_sent = true;
-    L.settle = GetTickCount64() + AUTO_SETTLE_MS;
+    /* Let the wheel reach the page, then keep sampling through smooth scrolling
+     * instead of discarding every intermediate frame for 800 ms. */
+    L.settle = GetTickCount64() + 80;
     SetTimer(L.bar, TIMER_AUTO, AUTO_STEP_MS, NULL);
     SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
 }
