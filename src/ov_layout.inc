@@ -82,7 +82,7 @@
 #define B_LAST                       B_GIF /* the commands are B_UNDO .. B_LAST */
 #define B_MORE                       33
 #define B_VARIANTS                   34 /* wide type selector after the size controls */
-#define TB_ITEMS                     20 /* main row entries including separators */
+#define TB_ITEMS                     21 /* main row entries including separators */
 #define B_SIZE                       40
 #define B_FINE                       58
 #define B_RANDOM_MOSAIC              59

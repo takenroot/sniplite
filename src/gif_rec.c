@@ -584,7 +584,8 @@ void rec_begin(void)
     /* the frame: a ring just outside the region, so that what is being
      * recorded is seen (the shape of scroll.c's) */
     int t = MAXI(px(2), 2);
-    R.frame = make(WS_EX_LAYERED | WS_EX_TRANSPARENT, rc.left - t, rc.top - t, w + 2 * t, h + 2 * t);
+    if (c.rec_border)
+        R.frame = make(WS_EX_LAYERED | WS_EX_TRANSPARENT, rc.left - t, rc.top - t, w + 2 * t, h + 2 * t);
     if (R.frame) {
         HRGN ring = CreateRectRgn(0, 0, w + 2 * t, h + 2 * t), hole = CreateRectRgn(t, t, t + w, t + h);
         CombineRgn(ring, ring, hole, RGN_DIFF);

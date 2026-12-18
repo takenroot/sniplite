@@ -34,7 +34,7 @@
 - **Bearbeiten**: vorhandene Markierungen nachträglich ändern und Ebenen ordnen
 - **OCR**: Offline-Erkennung für Text und Tabellen (optional)
 - **Scrollaufnahme**: scrollt automatisch und fügt die Seite live zusammen
-- **Aufnahme**: Bereichsaufnahme als GIF
+- **Aufnahme**: Bereichsaufnahme als MP4, WMV und GIF
 - **Sauber**: kostenlos, Open Source, werbefrei, keine Telemetrie
 - **Mehrsprachig**: 8 Sprachen integriert, folgt standardmäßig Windows
 
@@ -73,7 +73,7 @@ Updates, Autostart und der In-App-OCR-Download sind in der portablen Version dea
 | `Ctrl+S` | Speichern |
 | `Ctrl+T` / `Mittelklick` | Direkt anheften |
 | `Ctrl+L` | Scrollaufnahme |
-| 工具栏 → GIF | 将所选区域录制为 GIF |
+| 工具栏 | 将所选区域录制为 MP4 / WMV / GIF |
 | `Esc` | Abbrechen |
 
 Rechtsklick aufs Tray-Symbol → **Einstellungen** für weitere Kürzel und Optionen. Fast alle sind anpassbar.

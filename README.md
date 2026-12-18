@@ -34,7 +34,7 @@
 - **Edit**: Re-edit existing annotations and reorder layers
 - **OCR**: Offline text and table recognition (optional)
 - **Long screenshot**: Auto-scrolls and stitches pages on the fly
-- **Record**: Record any region to GIF
+- **Record**: Record any region to MP4, WMV, or GIF
 - **Clean**: Free, open source, no ads, no telemetry
 - **Multilingual**: 8 built-in languages, follows Windows by default
 
@@ -73,7 +73,7 @@ Auto-update, launch at startup, and in-app OCR download are disabled in the port
 | `Ctrl+S` | Save capture |
 | `Ctrl+T` / `Middle click` | Pin directly |
 | `Ctrl+L` | Long screenshot |
-| Toolbar → GIF | Record the selected region to GIF |
+| Toolbar | Record the selected region to MP4 / WMV / GIF |
 | `Esc` | Cancel |
 
 Right-click the tray icon → **Settings** for more shortcuts and options. Most shortcuts can be remapped.

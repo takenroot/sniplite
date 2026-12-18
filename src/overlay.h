@@ -52,8 +52,7 @@ bool capture_saved(const WCHAR *path, const uint32_t *px, int stride, int w, int
 bool long_begin(void);
 void long_cancel(void);
 
-/* rec.c: the GIF recorder. rec_begin is called by the capture, which closes
- * right after: its selection becomes the region that is recorded. */
+/* gif_rec.c: the standalone GIF recorder. */
 void rec_begin(void);
 void rec_cancel(void);
 

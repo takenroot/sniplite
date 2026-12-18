@@ -34,7 +34,7 @@
 - **Editar**: vuelve a editar anotaciones y cambia el orden de capas
 - **OCR**: reconocimiento offline de texto y tablas (opcional)
 - **Captura larga**: desplazamiento automático y unión sobre la marcha
-- **Grabar**: graba cualquier zona en GIF
+- **Grabar**: graba cualquier zona en MP4, WMV o GIF
 - **Limpio**: gratis, código abierto, sin anuncios ni telemetría
 - **Multilingüe**: 8 idiomas incluidos; sigue a Windows por defecto
 
@@ -73,7 +73,7 @@ Las actualizaciones, el inicio con Windows y la descarga de OCR desde la app est
 | `Ctrl+S` | Guardar |
 | `Ctrl+T` / `Clic central` | Fijar directamente |
 | `Ctrl+L` | Captura larga |
-| 工具栏 → GIF | 将所选区域录制为 GIF |
+| 工具栏 | 将所选区域录制为 MP4 / WMV / GIF |
 | `Esc` | Cancelar |
 
 Clic derecho en el icono de la bandeja → **Ajustes** para ver más atajos y opciones. Casi todos son personalizables.
