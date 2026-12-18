@@ -202,6 +202,7 @@ void config_defaults(Config *c)
     c->rec_border = true;
     c->rec_cursor = true;
     c->rec_click_fx = true;
+    c->rec_trail = true;
     c->rec_countdown = 3;
     c->rec_audio = REC_AUD_OFF;
     c->fps = 1; /* 15 frames a second */
@@ -313,6 +314,7 @@ static const ConfigKey kSettings[] = {
     FLAG(rec_border),
     FLAG(rec_cursor),
     FLAG(rec_click_fx),
+    FLAG(rec_trail),
     {L"rec_countdown", offsetof(Config, rec_countdown), KEY_COUNTDOWN, 0, NULL},
     CHOICE(rec_audio, "rec_audio", kRecordingAudio),
     {L"rec_fps", offsetof(Config, recording.fps), KEY_FPS, 0, NULL},

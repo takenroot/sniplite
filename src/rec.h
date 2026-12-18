@@ -37,6 +37,7 @@ typedef struct {
     RecOptions options;    /* fps, quality, kbps */
     int audio;             /* REC_AUD_* (effective for MP4) */
     bool click_fx;
+    bool trail_fx;      /* fading cursor motion trail */
     volatile LONG *cursor; /* live toggle */
     volatile LONG *mute;   /* live toggle */
 } RecParams;

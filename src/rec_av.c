@@ -28,6 +28,8 @@
 #define REC_AUD_CHUNK       960   /* 20ms at 48kHz */
 #define REC_AUD_RING        48000 /* 1s stereo int16 ring buffer */
 #define REC_MAX_RIPPLE      8
+#define REC_MAX_TRAIL       32
+#define REC_TRAIL_MS        420.0
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -104,6 +106,11 @@ typedef struct {
     int x, y; /* relative to cropped output frame */
     double t0;
 } RecRipple;
+
+typedef struct {
+    int x, y;
+    double t;
+} RecTrail;
 
 typedef struct {
     IAudioClient *client;
@@ -183,6 +190,9 @@ typedef struct {
     RecCursor cur;
     RecRipple rip[REC_MAX_RIPPLE];
     bool btn_l, btn_r;
+    RecTrail trail[REC_MAX_TRAIL];
+    int trail_head, trail_count;
+    bool trail_fx;
 } Rec;
 
 /* ---- shared parsing & logging --------------------------------------------------- */
@@ -414,7 +424,7 @@ static bool rec_ripple_update(Rec *r, bool enabled, double now)
     bool active = false;
     for (int i = 0; i < REC_MAX_RIPPLE; i++) {
         RecRipple *rp = &r->rip[i];
-        rp->active = rp->active && enabled && now >= rp->t0 && now - rp->t0 < 360.0;
+        rp->active = rp->active && enabled && now >= rp->t0 && now - rp->t0 < 450.0;
         active |= rp->active;
     }
     return active;
@@ -427,13 +437,62 @@ static void rec_ripple_draw(Rec *r, uint32_t *frame, double now)
         RecRipple *rp = &r->rip[i];
         if (!rp->active)
             continue;
-        float t = (float)((now - rp->t0) / 360.0);
+        float t = (float)((now - rp->t0) / 450.0);
         float ease = 1.f - (1.f - t) * (1.f - t);
         float rad = (6.f + 22.f * ease) * r->scale;
         int alpha = CLAMPI((int)((1.f - t) * 225.f), 0, 255);
         uint32_t col = rp->right ? 0xFF8C24u : 0x1A8CFFu;
+        if (t < 0.35f) {
+            float flash = 1.0f - t / 0.35f;
+            d_disc(&s, (float)rp->x + 0.5f, (float)rp->y + 0.5f, (5.0f - 1.5f * t) * r->scale, col, (int)(flash * 200.0f));
+        }
         d_disc(&s, (float)rp->x + 0.5f, (float)rp->y + 0.5f, rad, col, alpha / 4);
         d_ellipse(&s, (float)rp->x + 0.5f, (float)rp->y + 0.5f, rad, rad, 2.2f * r->scale, col, alpha);
+    }
+}
+
+static bool rec_trail_update(Rec *r, bool enabled, const CURSORINFO *cursor, double now)
+{
+    if (!enabled || !cursor->hCursor) {
+        if (!enabled)
+            r->trail_count = r->trail_head = 0;
+    } else {
+        int x = cursor->ptScreenPos.x - r->region.left;
+        int y = cursor->ptScreenPos.y - r->region.top;
+        bool push = r->trail_count == 0;
+        if (r->trail_count) {
+            const RecTrail *last = &r->trail[(r->trail_head - 1 + REC_MAX_TRAIL) % REC_MAX_TRAIL];
+            int dx = x - last->x, dy = y - last->y;
+            push = dx * dx + dy * dy >= 9; /* 3px minimum spacing */
+        }
+        if (push) {
+            r->trail[r->trail_head] = (RecTrail){x, y, now};
+            r->trail_head = (r->trail_head + 1) % REC_MAX_TRAIL;
+            if (r->trail_count < REC_MAX_TRAIL)
+                r->trail_count++;
+        }
+    }
+    while (r->trail_count &&
+           now - r->trail[(r->trail_head - r->trail_count + REC_MAX_TRAIL) % REC_MAX_TRAIL].t > REC_TRAIL_MS)
+        r->trail_count--;
+    return r->trail_count > 1;
+}
+
+static void rec_trail_draw(Rec *r, uint32_t *frame, double now)
+{
+    if (r->trail_count < 2)
+        return;
+    Surf s = {frame, r->out_w, 0, 0, {0, 0, r->out_w, r->out_h}};
+    for (int i = 1; i < r->trail_count; i++) {
+        const RecTrail *a = &r->trail[(r->trail_head - r->trail_count + i - 1 + REC_MAX_TRAIL) % REC_MAX_TRAIL];
+        const RecTrail *b = &r->trail[(r->trail_head - r->trail_count + i + REC_MAX_TRAIL) % REC_MAX_TRAIL];
+        float age = (float)((now - b->t) / REC_TRAIL_MS);
+        if (age >= 1.0f)
+            continue;
+        float k = 1.0f - age;
+        d_line(&s, (float)a->x + 0.5f, (float)a->y + 0.5f,
+               (float)b->x + 0.5f, (float)b->y + 0.5f,
+               (1.5f + 3.0f * k) * r->scale, 0x1A8CFFu, (int)(k * 110.0f));
     }
 }
 
@@ -1434,7 +1493,7 @@ static HRESULT rec_hdr_pixels(Rec *r, const D3D11_MAPPED_SUBRESOURCE *map, RecPi
 
 /* The DIB is already writable. A staged DXGI frame can feed NV12 directly
  * with its native pitch and orientation when no decoration is requested. */
-static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks, double now, double elapsed)
+static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks, bool trail, double now, double elapsed)
 {
     bool gif = r->format == REC_FORMAT_GIF;
     bool mapped = !r->gdi_mode;
@@ -1470,6 +1529,8 @@ static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks,
             pixels = (RecPixels){draw, 1, r->out_w};
         }
     }
+    if (trail)
+        rec_trail_draw(r, draw, now);
     if (clicks)
         rec_ripple_draw(r, draw, now);
     if (cursor->hCursor)
@@ -1670,6 +1731,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     /* An AAC writer can have just one of the two requested capture clients. */
     r.active_audio = r.audio_on ? (r.aud_sys.cap ? REC_AUD_SYS : 0) | (r.aud_mic.cap ? REC_AUD_MIC : 0) : REC_AUD_OFF;
     r.notify_wnd = notify_wnd;
+    r.trail_fx = p->trail_fx;
     if (notify_wnd)
         PostMessageW(notify_wnd, REC_WM_STARTED, r.active_audio, 0);
 
@@ -1677,7 +1739,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
     double start = now_ms(), paused_at = 0, paused_total = 0, retry_at = 0;
     CURSORINFO previous_cursor = {sizeof previous_cursor};
-    bool previous_ripples = false;
+    bool previous_ripples = false, previous_trail = false;
     int last = -1;
     unsigned written = 0;
     bool have = false, paused = false, last_masked = false;
@@ -1760,14 +1822,16 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
                               (cursor.hCursor && (cursor.ptScreenPos.x != previous_cursor.ptScreenPos.x ||
                                                   cursor.ptScreenPos.y != previous_cursor.ptScreenPos.y));
         bool ripples = p->click_fx && rec_ripple_update(&r, show_cur, now);
+        bool trail = r.trail_fx && rec_trail_update(&r, show_cur, &cursor, now);
         bool check_blank = r.white && r.capture_format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                            !r.hdr_verified && !r.masked &&
                            (r.hdr_gdi || GetTickCount64() - r.blank_checked >= 1000);
-        if (got || check_blank || cursor_changed || ripples || previous_ripples) {
-            hr = rec_prepare_pixels(&r, &cursor, ripples, now, elapsed);
+        if (got || check_blank || cursor_changed || ripples || previous_ripples || trail || previous_trail) {
+            hr = rec_prepare_pixels(&r, &cursor, ripples, trail, now, elapsed);
             if (hr == S_OK) {
                 previous_cursor = cursor;
                 previous_ripples = ripples;
+                previous_trail = trail;
             }
         } else if (r.format == REC_FORMAT_GIF) {
             hr = rec_gif_hold(&r, elapsed);

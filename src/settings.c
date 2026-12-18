@@ -463,6 +463,7 @@ static void show_gif_options(HWND p)
     SendDlgItemMessageW(p, PREF_GIF_COLOURS, CB_SETCURSEL, S.cfg.colours, 0);
     CheckDlgButton(p, PREF_REC_CURSOR, S.cfg.rec_cursor ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(p, PREF_REC_CLICKS, S.cfg.rec_click_fx ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(p, PREF_REC_TRAIL, S.cfg.rec_trail ? BST_CHECKED : BST_UNCHECKED);
 }
 
 static void sync_record_preferences(const Config *fresh)
@@ -1020,6 +1021,10 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         S.cfg.rec_click_fx = IsDlgButtonChecked(page, id) == BST_CHECKED;
         apply();
         break;
+    case PREF_REC_TRAIL:
+        S.cfg.rec_trail = IsDlgButtonChecked(page, id) == BST_CHECKED;
+        apply();
+        break;
     case PREF_REC_BORDER:
         S.cfg.rec_border = IsDlgButtonChecked(page, id) == BST_CHECKED;
         apply();
@@ -1250,6 +1255,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             S.cfg.colours = d.colours;
             S.cfg.rec_cursor = d.rec_cursor;
             S.cfg.rec_click_fx = d.rec_click_fx;
+            S.cfg.rec_trail = d.rec_trail;
             show_gif_options(page);
             S.cfg.rec_format = d.rec_format;
             S.cfg.recording = d.recording;

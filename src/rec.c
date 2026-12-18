@@ -67,6 +67,7 @@ static struct {
     int countdown, saved_cd;
     int audio;
     bool click_fx;
+    bool trail_fx;
     bool show_border;
     volatile LONG opt_cursor;
     volatile LONG opt_mute;
@@ -780,6 +781,7 @@ static DWORD WINAPI rec_worker(void *arg)
     p.options.fps = active_fps();
     p.audio = R.format == REC_FORMAT_MP4 ? R.audio : REC_AUD_OFF;
     p.click_fx = R.click_fx;
+    p.trail_fx = R.trail_fx;
     p.cursor = &R.opt_cursor;
     p.mute = &R.opt_mute;
 
@@ -1265,6 +1267,7 @@ int rec_main(int argc, WCHAR **argv)
     R.saved_cd = cfg.rec_countdown > 0 ? cfg.rec_countdown : 3;
     R.audio = cfg.rec_audio;
     R.click_fx = cfg.rec_click_fx;
+    R.trail_fx = cfg.rec_trail;
     R.opt_cursor = cfg.rec_cursor ? 1 : 0;
     R.opt_mute = 0;
 
@@ -1413,6 +1416,7 @@ int rec_test_main(int argc, WCHAR **argv)
     p.options = cfg.recording;
     p.audio = REC_AUD_OFF;
     p.click_fx = false;
+    p.trail_fx = cfg.rec_trail;
     p.cursor = &cursor;
     p.mute = &mute;
 

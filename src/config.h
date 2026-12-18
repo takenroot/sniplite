@@ -68,6 +68,7 @@ typedef struct {
     bool rec_border;                  /* outline the active recording area */
     bool rec_cursor;                  /* capture the mouse cursor while recording */
     bool rec_click_fx;                /* highlight left/right clicks while recording */
+    bool rec_trail;                   /* fading cursor motion trail while recording */
     int rec_countdown;                /* countdown seconds before recording starts (0..9) */
     int rec_audio;                    /* REC_AUD_* for MP4 recording */
     bool color_hex;                    /* a picked color is copied as #RRGGBB (else R, G, B) */
