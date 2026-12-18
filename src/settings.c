@@ -1802,6 +1802,7 @@ static void populate_page(int i)
         show_gif_options(p);
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264)");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"GIF");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
         const int quality[REC_QUALITY_COUNT] = {S_P_QUALITY_AUTO, S_P_QUALITY_SMALL, S_P_QUALITY_HIGH, S_P_QUALITY_CUSTOM};
         for (int i = 0; i < COUNTOF(quality); i++)

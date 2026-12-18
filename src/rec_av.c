@@ -1,13 +1,14 @@
 /* Recording A/V engine: DXGI desktop duplication (with GDI fallback and 4-rotation
  * support), live-toggleable cursor + click-ripple compositing, Media Foundation
  * H.264/MP4 (+ optional WASAPI AAC system loopback / mic audio) or WMV9/ASF,
- * and incremental dirty-rect WIC animated GIF output.
+ * and standalone gif.c animated GIF output.
  *
  * All COM/DXGI/D3D11/MF/WASAPI DLLs are loaded dynamically from System32 so
  * the background process carries none of them in its static import table. */
 #include "common.h"
 #include "config.h"
 #include "draw.h"
+#include "gif.h"
 #include "hdr.h"
 #include "rec.h"
 #include <d3d11.h>
@@ -20,7 +21,6 @@
 #include <mfreadwrite.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <wincodec.h>
 
 #define REC_ENCODER_THREADS 4
 #define REC_MF_VERSION      0x00020070
@@ -75,11 +75,6 @@ static const GUID k_iid_acc = {0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x
 static const GUID k_sub_float = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_sub_pcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-static const GUID k_clsid_wic = {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
-static const GUID k_iid_wic = {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
-static const GUID k_fmt_gif = {0x1f8a5601, 0x7d4d, 0x4cbd, {0x9c, 0x82, 0x1b, 0xc8, 0xd4, 0xee, 0xb9, 0xa5}};
-static const GUID k_wic_bgr32 = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0e}};
-static const GUID k_wic_idx8 = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x04}};
 
 typedef HRESULT(WINAPI *PFN_CreateDXGIFactory1)(REFIID, void **);
 typedef HRESULT(WINAPI *PFN_D3D11CreateDevice)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -176,14 +171,10 @@ typedef struct {
     RecAudSrc aud_sys, aud_mic;
     int64_t aud_written;
 
-    /* WIC incremental dirty-rect GIF writer */
-    IWICImagingFactory *wic;
-    IWICStream *gstream;
-    IWICBitmapEncoder *genc;
+    /* gif.c animated GIF writer */
+    Gif gif;
+    HANDLE gif_file;
     uint32_t *gif_pending;
-    BYTE *gif_tile, *gif_map;
-    WICColor gif_colors[256];
-    size_t gif_tile_cap;
     bool gif_have_pending;
     RECT gif_dirty;
     double gif_start_ms, gif_cs_err;
@@ -1065,41 +1056,16 @@ static bool rec_aud_open(Rec *r, int mode)
     return ok;
 }
 
-/* ---- WIC incremental dirty-rect animated GIF writer ----------------------------- */
+/* ---- gif.c animated GIF writer -------------------------------------------------- */
 
 static HRESULT rec_gif_open(Rec *r, const WCHAR *path)
 {
-    HRESULT hr = r->co_create(&k_clsid_wic, NULL, CLSCTX_INPROC_SERVER, &k_iid_wic, (void **)&r->wic);
-    if (FAILED(hr))
-        return hr;
-    hr = IWICImagingFactory_CreateStream(r->wic, &r->gstream);
-    if (FAILED(hr))
-        return hr;
-    hr = IWICStream_InitializeFromFilename(r->gstream, path, GENERIC_WRITE);
-    if (FAILED(hr))
-        return hr;
-    hr = IWICImagingFactory_CreateEncoder(r->wic, &k_fmt_gif, NULL, &r->genc);
-    if (FAILED(hr))
-        return hr;
-    hr = IWICBitmapEncoder_Initialize(r->genc, (IStream *)r->gstream, WICBitmapEncoderNoCache);
-    if (FAILED(hr))
-        return hr;
-    IWICMetadataQueryWriter *mqw = NULL;
-    if (SUCCEEDED(IWICBitmapEncoder_GetMetadataQueryWriter(r->genc, &mqw)) && mqw) {
-        static const BYTE kApp[11] = {'N', 'E', 'T', 'S', 'C', 'A', 'P', 'E', '2', '.', '0'};
-        static const BYTE kData[4] = {3, 1, 0, 0};
-        PROPVARIANT pv;
-        memset(&pv, 0, sizeof pv);
-        pv.vt = VT_UI1 | VT_VECTOR;
-        pv.caub.cElems = sizeof kApp;
-        pv.caub.pElems = (BYTE *)kApp;
-        IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/appext/Application", &pv);
-        pv.caub.cElems = sizeof kData;
-        pv.caub.pElems = (BYTE *)kData;
-        IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/appext/Data", &pv);
-        IWICMetadataQueryWriter_Release(mqw);
-    }
-    return S_OK;
+    Config cfg;
+    config_load(&cfg);
+    if (!gif_begin(&r->gif, r->out_w, r->out_h, kColours[cfg.colours]))
+        return E_OUTOFMEMORY;
+    r->gif_file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    return r->gif_file != INVALID_HANDLE_VALUE ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
 static bool bgra_diff(const uint32_t *a, const uint32_t *b, int w, int h, RECT *out)
@@ -1108,19 +1074,13 @@ static bool bgra_diff(const uint32_t *a, const uint32_t *b, int w, int h, RECT *
     for (int y = 0; y < h; y++) {
         const uint32_t *pa = a + (size_t)y * (size_t)w;
         const uint32_t *pb = b + (size_t)y * (size_t)w;
-        int row_l = -1, row_r = -1;
         for (int x = 0; x < w; x++) {
-            if ((pa[x] ^ pb[x]) & 0x00FFFFFFu) {
-                if (row_l < 0)
-                    row_l = x;
-                row_r = x;
+            if ((pa[x] & 0xffffffu) != (pb[x] & 0xffffffu)) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
             }
-        }
-        if (row_l >= 0) {
-            if (y < min_y) min_y = y;
-            max_y = y;
-            if (row_l < min_x) min_x = row_l;
-            if (row_r > max_x) max_x = row_r;
         }
     }
     if (max_x < 0)
@@ -1129,165 +1089,15 @@ static bool bgra_diff(const uint32_t *a, const uint32_t *b, int w, int h, RECT *
     return true;
 }
 
-/* Reusing a screen color must restore the same decoded pixel, even when the
- * surrounding rectangle changes. Use one palette and screen-aligned dithering. */
-static BYTE gif_nearest(const WICColor *colors, UINT count, int red, int green, int blue)
+static HRESULT rec_gif_write_pending(Rec *r, int delay_cs)
 {
-    int best = INT_MAX;
-    BYTE index = 0;
-    for (UINT i = 0; i < count; i++) {
-        int dr = red - (int)((colors[i] >> 16) & 255);
-        int dg = green - (int)((colors[i] >> 8) & 255);
-        int db = blue - (int)(colors[i] & 255);
-        int dist = dr * dr + dg * dg + db * db;
-        if (dist < best) {
-            best = dist;
-            index = (BYTE)i;
-        }
-    }
-    return index;
-}
-
-static HRESULT rec_gif_palette(Rec *r)
-{
-    IWICBitmap *first = NULL;
-    IWICPalette *pal = NULL;
-    UINT count = 0, stride = (UINT)r->out_w * 4;
-    HRESULT hr = IWICImagingFactory_CreateBitmapFromMemory(r->wic, (UINT)r->out_w, (UINT)r->out_h,
-                         &k_wic_bgr32, stride, stride * (UINT)r->out_h, (BYTE *)r->gif_pending, &first);
-    if (SUCCEEDED(hr))
-        hr = IWICImagingFactory_CreatePalette(r->wic, &pal);
-    if (SUCCEEDED(hr))
-        hr = IWICPalette_InitializeFromBitmap(pal, (IWICBitmapSource *)first, 108, FALSE);
-    if (SUCCEEDED(hr))
-        hr = IWICPalette_GetColors(pal, 108, r->gif_colors, &count);
-    if (first) IWICBitmap_Release(first);
-    if (SUCCEEDED(hr)) {
-        /* A nearly flat first screen leaves room for a denser fallback cube.
-         * Fill the remaining entries with grays for text and window chrome. */
-        int levels = count <= 8 ? 6 : 5;
-        for (int red = 0; red < levels; red++)
-            for (int green = 0; green < levels; green++)
-                for (int blue = 0; blue < levels; blue++) {
-                    UINT steps = (UINT)levels - 1;
-                    UINT rr = (red * 255u + steps / 2) / steps;
-                    UINT gg = (green * 255u + steps / 2) / steps;
-                    UINT bb = (blue * 255u + steps / 2) / steps;
-                    r->gif_colors[count++] = 0xff000000u | rr << 16 | gg << 8 | bb;
-                }
-        UINT space = 256 - count;
-        for (UINT i = 1; i <= space; i++)
-            r->gif_colors[count++] = 0xff000000u | ((i * 255 + (space + 1) / 2) / (space + 1)) * 0x010101u;
-        hr = IWICPalette_InitializeCustom(pal, r->gif_colors, count);
-    }
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapEncoder_SetPalette(r->genc, pal);
-    if (pal) IWICPalette_Release(pal);
-    if (FAILED(hr))
-        return hr;
-    r->gif_map = mem_alloc(32768 + 256);
-    if (!r->gif_map)
-        return E_OUTOFMEMORY;
-    for (int i = 0; i < 32768; i++)
-        r->gif_map[i] = gif_nearest(r->gif_colors, count, ((i >> 10) & 31) * 8 + 4,
-                                    ((i >> 5) & 31) * 8 + 4, (i & 31) * 8 + 4);
-    for (int i = 0; i < 256; i++)
-        r->gif_map[32768 + i] = gif_nearest(r->gif_colors, count, i, i, i);
+    if (!gif_patch_delay(&r->gif, delay_cs))
+        return E_FAIL;
+    DWORD written = 0;
+    if (!WriteFile(r->gif_file, r->gif.buf, (DWORD)r->gif.n, &written, NULL) || written != (DWORD)r->gif.n)
+        return HRESULT_FROM_WIN32(GetLastError());
+    r->gif_written++;
     return S_OK;
-}
-
-static BYTE gif_lookup(const Rec *r, int red, int green, int blue)
-{
-    if (red == green && red == blue)
-        return r->gif_map[32768 + red];
-    return r->gif_map[((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3)];
-}
-
-static BYTE gif_index(const Rec *r, uint32_t pixel, int x, int y)
-{
-    static const BYTE threshold[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-    int red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
-    BYTE first = gif_lookup(r, red, green, blue);
-    uint32_t one = r->gif_colors[first];
-    int dr = red - (int)((one >> 16) & 255), dg = green - (int)((one >> 8) & 255);
-    int db = blue - (int)(one & 255);
-    if (!dr && !dg && !db)
-        return first;
-    /* Look across the requested color for a second palette entry. Project the
-     * requested color onto that pair to select the ordered pattern's coverage. */
-    BYTE other = gif_lookup(r, CLAMPI(red + dr, 0, 255), CLAMPI(green + dg, 0, 255), CLAMPI(blue + db, 0, 255));
-    if (other == first)
-        return first;
-    uint32_t two = r->gif_colors[other];
-    int vr = (int)((two >> 16) & 255) - (int)((one >> 16) & 255);
-    int vg = (int)((two >> 8) & 255) - (int)((one >> 8) & 255);
-    int vb = (int)(two & 255) - (int)(one & 255);
-    int projection = dr * vr + dg * vg + db * vb, length = vr * vr + vg * vg + vb * vb;
-    int phase = threshold[(y & 3) * 4 + (x & 3)];
-    return projection * 32 > (phase * 2 + 1) * length ? other : first;
-}
-
-static HRESULT rec_gif_write_frame(Rec *r, RECT dirty, int delay_cs)
-{
-    int rw = dirty.right - dirty.left, rh = dirty.bottom - dirty.top;
-    if (rw <= 0 || rh <= 0)
-        return S_OK;
-    HRESULT hr;
-    if (!r->gif_map && FAILED(hr = rec_gif_palette(r)))
-        return hr;
-    size_t need = (size_t)rw * (size_t)rh;
-    if (need > r->gif_tile_cap) {
-        BYTE *buf = mem_grow(r->gif_tile, need);
-        if (!buf)
-            return E_OUTOFMEMORY;
-        r->gif_tile = buf;
-        r->gif_tile_cap = need;
-    }
-    for (int j = 0; j < rh; j++) {
-        const uint32_t *src = r->gif_pending + (size_t)(dirty.top + j) * r->out_w + dirty.left;
-        BYTE *dest = r->gif_tile + (size_t)j * rw;
-        for (int i = 0; i < rw; i++)
-            dest[i] = gif_index(r, src[i], dirty.left + i, dirty.top + j);
-    }
-    IWICBitmapFrameEncode *frame = NULL;
-    hr = IWICBitmapEncoder_CreateNewFrame(r->genc, &frame, NULL);
-    if (FAILED(hr))
-        goto done;
-    hr = IWICBitmapFrameEncode_Initialize(frame, NULL);
-    if (FAILED(hr))
-        goto done;
-    IWICMetadataQueryWriter *mqw = NULL;
-    if (SUCCEEDED(IWICBitmapFrameEncode_GetMetadataQueryWriter(frame, &mqw)) && mqw) {
-        PROPVARIANT pv;
-        memset(&pv, 0, sizeof pv);
-        pv.vt = VT_UI2;
-        pv.uiVal = (USHORT)CLAMPI(delay_cs, 2, 65535);
-        IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/grctlext/Delay", &pv);
-        pv.vt = VT_UI1;
-        pv.bVal = 1; /* keep prior pixels intact so dirty sub-frames compose cleanly */
-        IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/grctlext/Disposal", &pv);
-        if (dirty.left || dirty.top) {
-            pv.vt = VT_UI2;
-            pv.uiVal = (USHORT)dirty.left;
-            IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/imgdesc/Left", &pv);
-            pv.uiVal = (USHORT)dirty.top;
-            IWICMetadataQueryWriter_SetMetadataByName(mqw, L"/imgdesc/Top", &pv);
-        }
-        IWICMetadataQueryWriter_Release(mqw);
-    }
-    WICPixelFormatGUID pf = k_wic_idx8;
-    hr = IWICBitmapFrameEncode_SetSize(frame, (UINT)rw, (UINT)rh);
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &pf);
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_WritePixels(frame, (UINT)rh, (UINT)rw, (UINT)need, r->gif_tile);
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_Commit(frame);
-done:
-    if (frame) IWICBitmapFrameEncode_Release(frame);
-    if (SUCCEEDED(hr))
-        r->gif_written++;
-    return hr;
 }
 
 static HRESULT rec_gif_flush(Rec *r, double end_ms)
@@ -1301,7 +1111,7 @@ static HRESULT rec_gif_flush(Rec *r, double end_ms)
     if (delay_cs > 65535)
         delay_cs = 65535;
     r->gif_cs_err = dur_cs - delay_cs;
-    return rec_gif_write_frame(r, r->gif_dirty, delay_cs);
+    return rec_gif_write_pending(r, delay_cs);
 }
 
 /* GIF delays are at most 65535 centiseconds. Keep long still periods using
@@ -1313,7 +1123,8 @@ static HRESULT rec_gif_hold(Rec *r, double elapsed_ms)
         HRESULT hr = rec_gif_flush(r, split);
         if (FAILED(hr))
             return hr;
-        r->gif_dirty = (RECT){0, 0, 1, 1};
+        if (!gif_frame(&r->gif, r->gif_pending, r->out_w, 60000))
+            return E_FAIL;
         r->gif_start_ms = split;
     }
     return S_OK;
@@ -1324,7 +1135,8 @@ static HRESULT rec_gif_step(Rec *r, const uint32_t *pixels, double elapsed_ms)
     size_t bytes = (size_t)r->out_w * (size_t)r->out_h * 4;
     if (!r->gif_have_pending) {
         memcpy(r->gif_pending, pixels, bytes);
-        r->gif_dirty = (RECT){0, 0, r->out_w, r->out_h};
+        if (!gif_frame(&r->gif, pixels, r->out_w, 1))
+            return E_FAIL;
         r->gif_start_ms = elapsed_ms;
         r->gif_have_pending = true;
         return S_OK;
@@ -1339,7 +1151,8 @@ static HRESULT rec_gif_step(Rec *r, const uint32_t *pixels, double elapsed_ms)
     if (FAILED(hr))
         return hr;
     memcpy(r->gif_pending, pixels, bytes);
-    r->gif_dirty = dirty;
+    if (!gif_frame(&r->gif, pixels, r->out_w, 1))
+        return E_FAIL;
     r->gif_start_ms = elapsed_ms;
     return S_OK;
 }
@@ -1350,6 +1163,13 @@ static HRESULT rec_gif_finish(Rec *r, double end_ms)
     if (SUCCEEDED(hr))
         hr = rec_gif_flush(r, end_ms);
     r->gif_have_pending = false;
+    if (SUCCEEDED(hr) && !gif_end(&r->gif))
+        hr = E_FAIL;
+    if (SUCCEEDED(hr)) {
+        DWORD written = 0;
+        if (!WriteFile(r->gif_file, r->gif.buf, (DWORD)r->gif.n, &written, NULL) || written != (DWORD)r->gif.n)
+            hr = HRESULT_FROM_WIN32(GetLastError());
+    }
     return hr;
 }
 
@@ -1687,32 +1507,19 @@ static HRESULT rec_close(Rec *r)
         IMFSinkWriter_Release(r->writer);
         r->writer = NULL;
     }
-    if (r->genc) {
-        if (r->gif_written) {
-            HRESULT hr = IWICBitmapEncoder_Commit(r->genc);
-            if (FAILED(hr)) {
-                rec_log(L"gif_commit", hr);
-                if (SUCCEEDED(result))
-                    result = hr;
-            }
-        }
-        IWICBitmapEncoder_Release(r->genc);
-        r->genc = NULL;
+    if (r->gif_file && r->gif_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(r->gif_file);
+        r->gif_file = NULL;
     }
-    if (r->gstream) { IWICStream_Release(r->gstream); r->gstream = NULL; }
-    if (r->wic) { IWICImagingFactory_Release(r->wic); r->wic = NULL; }
+    gif_free(&r->gif);
     rec_aud_src_close(&r->aud_sys);
     rec_aud_src_close(&r->aud_mic);
     rec_release_display(r);
     mem_free(r->hdr_bgra);
     mem_free(r->scratch);
     mem_free(r->gif_pending);
-    mem_free(r->gif_tile);
-    mem_free(r->gif_map);
     mem_free(r->nv12);
     r->scratch = r->gif_pending = NULL;
-    r->gif_tile = r->gif_map = NULL;
-    r->gif_tile_cap = 0;
     r->nv12 = NULL;
     img_destroy(&r->cur.image);
     if (r->mf_started && r->mf_shutdown) r->mf_shutdown();

@@ -28,6 +28,8 @@
 #define HK_READY_START  1
 #define HK_READY_CANCEL 2
 #define HK_LIVE_PAUSE   3
+#define HK_LIVE_STOP    4
+#define HK_LIVE_CANCEL  5
 
 enum { ST_READY = 0, ST_COUNTDOWN, ST_RECORDING, ST_SAVING };
 
@@ -337,28 +339,10 @@ static void frame_paint(HWND h)
     }
     if (R.frame_img.px) {
         Surf s = surf_img(&R.frame_img, 0, 0);
-        if (R.state == ST_READY) {
-            d_fill(&s, rc, 0x1E1E22u);
-            for (int i = 0; i < R.frame_t; i++)
-                d_dash_frame(&s, rect_inflate(rc, -i), ACCENT, 0xFFFFFFu, MAXI(6, px(8)));
-            int cl = MINI(px(16), MINI(w, hgt) / 4), t = R.frame_t;
-            RECT corners[8] = {
-                {0, 0, cl, t}, {0, 0, t, cl},
-                {w - cl, 0, w, t}, {w - t, 0, w, cl},
-                {0, hgt - t, cl, hgt}, {0, hgt - cl, t, hgt},
-                {w - cl, hgt - t, w, hgt}, {w - t, hgt - cl, w, hgt},
-            };
-            for (int i = 0; i < 8; i++)
-                d_fill(&s, corners[i], 0xFFFFFFu);
-        } else if (R.state == ST_COUNTDOWN) {
-            d_fill(&s, rc, ACCENT);
-        } else if (R.paused) {
-            d_fill(&s, rc, 0x2B2B2Fu);
-            for (int i = 0; i < R.frame_t; i++)
-                d_dash_frame(&s, rect_inflate(rc, -i), 0xF5A623u, 0x3A3A40u, MAXI(6, px(8)));
-        } else {
-            d_fill(&s, rc, 0xE5484Du);
-        }
+        /* A plain solid hairline ring; no diagonal stripes or corner blocks. */
+        uint32_t col = R.state == ST_READY ? (uint32_t)ACCENT
+                       : R.paused ? 0xF5A623u : 0xE5484Du;
+        d_frame(&s, rc, R.frame_t, col);
         BitBlt(dc, 0, 0, w, hgt, R.frame_img.dc, 0, 0, SRCCOPY);
     }
     EndPaint(h, &ps);
@@ -461,7 +445,7 @@ static void frame_apply_live(bool live)
     else
         ex &= ~WS_EX_TRANSPARENT;
     SetWindowLongPtrW(R.frame, GWL_EXSTYLE, ex);
-    R.frame_t = live ? MAXI(2, px(3)) : MAXI(5, px(6));
+    R.frame_t = live ? MAXI(2, px(2)) : MAXI(4, px(4));
     win_move_frame(R.frame, R.rc, R.frame_t);
     bool visible = !live || R.show_border;
     ShowWindow(R.frame, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -520,7 +504,7 @@ const WCHAR *rec_audio_label(int mode)
 static const WCHAR *bar_btn_tip(int id)
 {
     switch (id) {
-    case RB_FMT:       return L"MP4 / WMV";
+    case RB_FMT:       return L"MP4 / WMV / GIF";
     case RB_FPS:       return L"FPS";
     case RB_AUDIO:     return rec_audio_label(R.audio);
     case RB_CURSOR:
@@ -592,34 +576,24 @@ static void rec_bar_layout(void)
     R.nbtn = 0;
     R.nsep = 0;
     int pad = px(4), bs = px(30), by = pad, bh = 2 * pad + bs;
-    int x = pad + px(6);
+    int x = pad + px(4);
     if (R.state == ST_READY) {
-        x += px(76); /* size readout: e.g. 1920x1080 */
-        add_sep(&x);
-        add_btn(RB_FMT, x, by, px(42), bs); x += px(42);
-        add_btn(RB_FPS, x, by, px(50), bs); x += px(50);
+        add_btn(RB_FMT, x, by, px(46), bs); x += px(46);
+        add_btn(RB_FPS, x, by, px(56), bs); x += px(56);
         if (R.format == REC_FORMAT_MP4) {
-            add_btn(RB_AUDIO, x, by, px(76), bs); x += px(76);
+            add_btn(RB_AUDIO, x, by, px(72), bs); x += px(72);
         }
         add_sep(&x);
-        add_btn(RB_CURSOR, x, by, bs, bs); x += bs;
-        add_btn(RB_CLICKFX, x, by, bs, bs); x += bs;
-        add_btn(RB_COUNTDOWN, x, by, bs, bs); x += bs;
+        add_btn(RB_COUNTDOWN, x, by, px(34), bs); x += px(34);
         add_sep(&x);
         add_btn(RB_START, x, by, bs, bs); x += bs;
         add_btn(RB_CANCEL, x, by, bs, bs); x += bs;
         x += pad;
     } else {
-        /* Live recording bar: [dot + time  fmt  size] | [cur] [mute?] [pause] | [discard] [stop] */
+        /* Compact live panel: [dot time fmt size] | [pause/resume] [done] */
         x += px(188);
         add_sep(&x);
-        add_btn(RB_L_CURSOR, x, by, bs, bs); x += bs;
-        if (R.active_audio) {
-            add_btn(RB_L_MUTE, x, by, bs, bs); x += bs;
-        }
         add_btn(RB_L_PAUSE, x, by, bs, bs); x += bs;
-        add_sep(&x);
-        add_btn(RB_L_DISCARD, x, by, bs, bs); x += bs;
         add_btn(RB_L_STOP, x, by, bs, bs); x += bs;
         x += pad;
     }
@@ -692,18 +666,11 @@ static void rec_bar_paint(HWND h)
 
     float isz = (float)px(18);
     if (R.state == ST_READY) {
-        WCHAR sz_txt[32];
-        wsprintfW(sz_txt, L"%d\x00D7%d", R.rc.right - R.rc.left, R.rc.bottom - R.rc.top);
-        RECT sr = {pad + px(6), 0, pad + px(6) + px(76), all.bottom};
-        draw_label_in(R.bar_img.dc, R.font_ui, sr, sz_txt, ui_pal[P_NOTE], DT_LEFT);
-
         for (int i = 0; i < R.nbtn; i++) {
             int id = R.btns[i].id;
             RECT b = R.btns[i].rc;
-            bool disabled = (id == RB_AUDIO && R.format != REC_FORMAT_MP4) || (id == RB_CLICKFX && !R.opt_cursor);
-            bool active = (id == RB_CURSOR && R.opt_cursor) ||
-                          (id == RB_CLICKFX && R.opt_cursor && R.click_fx) ||
-                          (id == RB_AUDIO && R.format == REC_FORMAT_MP4 && R.audio != REC_AUD_OFF) ||
+            bool disabled = (id == RB_AUDIO && R.format != REC_FORMAT_MP4);
+            bool active = (id == RB_AUDIO && R.format == REC_FORMAT_MP4 && R.audio != REC_AUD_OFF) ||
                           (id == RB_COUNTDOWN && R.countdown > 0);
             if (active)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[P_ON]);
@@ -723,16 +690,9 @@ static void rec_bar_paint(HWND h)
             } else if (id == RB_AUDIO) {
                 int ic = R.audio == REC_AUD_OFF ? IC_VOLUME_OFF : R.audio == REC_AUD_MIC ? IC_MIC : IC_VOLUME;
                 float aisz = (float)px(15);
-                d_icon(&s, ic, (float)(b.left + px(5)), (float)(b.top + b.bottom) * 0.5f - aisz * 0.5f, aisz, fg);
-                RECT tr = {b.left + px(23), b.top, b.right - px(3), b.bottom};
+                d_icon(&s, ic, (float)(b.left + px(4)), (float)(b.top + b.bottom) * 0.5f - aisz * 0.5f, aisz, fg);
+                RECT tr = {b.left + px(21), b.top, b.right - px(2), b.bottom};
                 draw_label_in(R.bar_img.dc, R.font_ui, tr, rec_audio_label(R.audio), fg, DT_LEFT);
-            } else if (id == RB_CURSOR) {
-                d_icon(&s, IC_CURSOR, (float)(b.left + b.right) * 0.5f - isz * 0.5f,
-                       (float)(b.top + b.bottom) * 0.5f - isz * 0.5f, isz, fg);
-            } else if (id == RB_CLICKFX) {
-                float cx = (float)(b.left + b.right) * 0.5f, cy = (float)(b.top + b.bottom) * 0.5f;
-                d_ellipse(&s, cx, cy, (float)px(7), (float)px(7), 1.5f * R.s, fg, 220);
-                d_disc(&s, cx, cy, (float)px(3), fg, 255);
             } else if (id == RB_COUNTDOWN) {
                 WCHAR t[12];
                 wsprintfW(t, L"%ds", CLAMPI(R.countdown, 0, 9));
@@ -778,25 +738,17 @@ static void rec_bar_paint(HWND h)
             int id = R.btns[i].id;
             RECT b = R.btns[i].rc;
             bool disabled = R.state == ST_SAVING;
-            bool active = (id == RB_L_CURSOR && R.opt_cursor) ||
-                          (id == RB_L_MUTE && !R.opt_mute) ||
-                          (id == RB_L_PAUSE && R.paused);
+            bool active = id == RB_L_PAUSE && R.paused;
             if (!disabled && active)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[P_ON]);
             else if (!disabled && R.hover == id)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[R.down == id ? P_DOWN : P_HOVER]);
-            int ic = IC_STOP;
-            if (id == RB_L_CURSOR) ic = IC_CURSOR;
-            else if (id == RB_L_MUTE)
-                ic = (R.active_audio == REC_AUD_SYS) ? (R.opt_mute ? IC_VOLUME_OFF : IC_VOLUME)
-                                              : (R.opt_mute ? IC_MIC_OFF : IC_MIC);
-            else if (id == RB_L_PAUSE) ic = R.paused ? IC_PLAY : IC_PAUSE;
-            else if (id == RB_L_DISCARD) ic = IC_TRASH;
+            int ic = id == RB_L_PAUSE ? (R.paused ? IC_PLAY : IC_PAUSE) : IC_OK;
             uint32_t fg;
             if (disabled)
                 fg = ui_pal[P_ICON_OFF];
             else if (id == RB_L_STOP)
-                fg = ui_pal == kPalDark ? 0xFF6065u : 0xD93025u;
+                fg = ui_pal[P_ACCENT];
             else
                 fg = ui_pal[active ? P_ICON_ON : P_ICON];
             d_icon(&s, ic, (float)(b.left + b.right) * 0.5f - isz * 0.5f,
@@ -867,10 +819,15 @@ static void rec_hotkeys_live(bool on)
 {
     if (!R.bar)
         return;
-    if (on)
+    if (on) {
         RegisterHotKey(R.bar, HK_LIVE_PAUSE, MOD_CONTROL | MOD_SHIFT, 'P');
-    else
+        RegisterHotKey(R.bar, HK_LIVE_STOP, MOD_CONTROL, VK_RETURN);
+        RegisterHotKey(R.bar, HK_LIVE_CANCEL, 0, VK_ESCAPE);
+    } else {
         UnregisterHotKey(R.bar, HK_LIVE_PAUSE);
+        UnregisterHotKey(R.bar, HK_LIVE_STOP);
+        UnregisterHotKey(R.bar, HK_LIVE_CANCEL);
+    }
 }
 
 static void rec_begin_worker(void)
@@ -1012,7 +969,7 @@ static void rec_handle_click(int id)
         return;
     switch (id) {
     case RB_FMT:
-        R.format = (R.format + 1) % (REC_FORMAT_WMV + 1);
+        R.format = (R.format + 1) % REC_FORMAT_COUNT;
         rec_set_selection(R.selection);
         R.fmt_changed = true;
         relayout = true;
@@ -1139,6 +1096,10 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 rec_cancel_exit();
         } else if (wp == HK_LIVE_PAUSE) {
             rec_pause_toggle();
+        } else if (wp == HK_LIVE_STOP && R.state == ST_RECORDING) {
+            rec_stop_click();
+        } else if (wp == HK_LIVE_CANCEL && R.state == ST_RECORDING) {
+            rec_discard_click();
         }
         return 0;
     case WM_MOUSEMOVE: {
@@ -1357,7 +1318,7 @@ int rec_main(int argc, WCHAR **argv)
     if (R.s < 1.f)
         R.s = 1.f;
     R.state = ST_READY;
-    R.frame_t = MAXI(5, px(6));
+    R.frame_t = MAXI(4, px(4));
 
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSW wc = {0};
@@ -1386,7 +1347,7 @@ int rec_main(int argc, WCHAR **argv)
                             WS_POPUP, 0, 0, R.bar_img.w, R.bar_img.h, NULL, NULL, inst, NULL);
     int code = EXIT_FAIL;
     if (R.bar && R.bar_img.px) {
-        int round = 1; /* DWMWCP_DONOTROUND: square corners matching screenshot toolbar */
+        int round = 2; /* DWMWCP_ROUND: matches the compact capture panels */
         DwmSetWindowAttribute(R.bar, 33, &round, sizeof round);
         rec_bar_place(R.bar_img.w, R.bar_img.h, true);
         rec_hotkeys_ready(true);

@@ -1527,8 +1527,7 @@ FUNC finish
         call record_begin               /* starts the recording helper (main.c) */
         jmp .Lfi_rec_chk
 .Lfi_rec_gif:
-        call rec_begin                  /* your standalone GIF recorder (gif_rec.c) */
-        jmp .Lfi_cancel
+        call record_begin_gif           /* opens the unified recorder set to GIF */
 .Lfi_rec_chk:
         test al, al
         jz .Lfi_restore

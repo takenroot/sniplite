@@ -2533,7 +2533,7 @@ void picker_readout(unsigned rgb, WCHAR *first, WCHAR *second)
 /* Geometry, rendering and hit testing consume the same visible order. */
 static const signed char bar_order[] = {
     T_RECT, T_LINE, T_PEN, T_MOSAIC, T_TEXT, T_NUMBER, T_SPOT, T_LENS,
-    -1, B_UNDO, B_REDO, -1, B_LONG, B_REC, B_GIF, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
+    -1, B_UNDO, B_REDO, -1, B_LONG, B_REC, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
 };
 _Static_assert(COUNTOF(bar_order) == TB_ITEMS, "toolbar capacity");
 signed char capture_order[TB_ITEMS];
@@ -2569,7 +2569,7 @@ void prepare_capture_order(void)
     for (int i = 0; i < TB_ITEMS; ++i) {
         int id = bar_order[i];
         if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) ||
-            (id == B_LONG && image_editing) || ((id == B_REC || id == B_GIF) && !can_record))
+            (id == B_LONG && image_editing) || (id == B_REC && !can_record))
             continue;
         if (i < 3) id = session_tools[i];
         capture_order[capture_count++] = id;
@@ -3385,7 +3385,6 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             SetEvent(g_rec_cancel);
         ov_cancel();
         long_cancel();
-        rec_cancel();
         pin_close_all();
         ipc_close(ipc_find_dialog(SHORTCUTS_MARK)); /* its windows go with it */
         ipc_close(ipc_find_dialog(SETTINGS_MARK));
