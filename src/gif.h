@@ -30,6 +30,8 @@ bool gif_write_frame(Gif *g, const uint8_t *idx, int fw, int fh, int fx, int fy,
  * of a second. The encoder finds the part that changed by itself. The bytes of
  * the frame are in g->buf. */
 bool gif_frame(Gif *g, const uint32_t *px, int stride, int delay_cs);
+/* Set the delay of the frame currently in g->buf before it is written out. */
+bool gif_patch_delay(Gif *g, int delay_cs);
 /* The last byte of the file. */
 bool gif_end(Gif *g);
 /* The memory the encoder took. */

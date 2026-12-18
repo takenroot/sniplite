@@ -427,6 +427,8 @@ static void show_record_options(HWND p)
         SendDlgItemMessageW(p, PREF_QUALITY, CB_ADDSTRING, 0, (LPARAM)text);
     }
     SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.colours, 0);
+    CheckDlgButton(p, PREF_REC_CURSOR, S.cfg.rec_cursor ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(p, PREF_REC_CLICKS, S.cfg.rec_click_fx ? BST_CHECKED : BST_UNCHECKED);
 }
 
 static void sync_record_preferences(const Config *fresh)
@@ -954,8 +956,12 @@ static void page_command(HWND page, int id, int code, HWND ctl)
     if (code != BN_CLICKED)
         return;
     switch (id) {
-    case PREF_REC_BORDER:
-        S.cfg.rec_border = IsDlgButtonChecked(page, id) == BST_CHECKED;
+    case PREF_REC_CURSOR:
+        S.cfg.rec_cursor = IsDlgButtonChecked(page, id) == BST_CHECKED;
+        apply();
+        break;
+    case PREF_REC_CLICKS:
+        S.cfg.rec_click_fx = IsDlgButtonChecked(page, id) == BST_CHECKED;
         apply();
         break;
     case PREF_RATE_APPLY:
@@ -1182,6 +1188,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         } else if (page == S.page[PG_RECORD]) {
             S.cfg.fps = d.fps;
             S.cfg.colours = d.colours;
+            S.cfg.rec_cursor = d.rec_cursor;
+            S.cfg.rec_click_fx = d.rec_click_fx;
             show_record_options(page);
             S.cfg.rec_dir[0] = 0;
             S.custom = false;

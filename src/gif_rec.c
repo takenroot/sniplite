@@ -5,12 +5,11 @@
  * region; a thin ring around the region shows where the recording is, and a
  * small panel beside it shows the time, the number of frames and the size of
  * the file; the panel can be dragged out of the way by its body. Ctrl+Enter
- * stops the recording and keeps the file, Esc stops it and throws it away.
+ * stops the recording and keeps the file, Esc stops it and throws it away,
+ * Ctrl+Shift+P pauses and resumes.
  *
- * The file is written as the recording goes, so that the memory is one frame
- * and the file on disk is a valid GIF up to the last frame that was written.
- * The frame that did not change is written as one transparent pixel, so that
- * the delays stay exact.
+ * A frame is held in memory until the picture changes or the recording ends,
+ * so a still screen adds no frames and its delay stays exact.
  *
  * The window helpers of scroll.c are written again here, small and plainly, so
  * that the file the author reads is only the new code. */
@@ -35,9 +34,23 @@
 #define TIMER_GRAB 1
 #define HK_CANCEL 1
 #define HK_STOP 2
+#define HK_PAUSE 3
+#define REC_MAX_RIPPLE 8
 
 extern uint8_t O[];            /* the capture's state (ov_layout.inc) */
 extern const uint32_t *ui_pal; /* the bars' colors, by P_* (ov_base.S, main.c) */
+
+typedef struct {
+    HCURSOR handle;
+    int hot_x, hot_y;
+    Img image;
+} RecCursor;
+
+typedef struct {
+    bool active, right;
+    int x, y;
+    double t0;
+} RecRipple;
 
 static struct {
     bool on;
@@ -52,6 +65,15 @@ static struct {
     POINT grab;  /* where on the panel the drag took hold */
     Img shot;   /* the region, as it is read */
     Img small;  /* the region, scaled down */
+    Img previous; /* the last captured picture, to skip unchanged frames */
+    bool have_frame;
+    double frame_start;
+    bool paused;
+    double paused_at, paused_total;
+    bool cursor_on, clicks_on;
+    RecCursor cur;
+    RecRipple rip[REC_MAX_RIPPLE];
+    bool btn_l, btn_r;
     Img bar;    /* the picture of the panel */
     Gif gif;
     HANDLE file;
@@ -95,18 +117,22 @@ static void hotkeys(bool on)
     if (on) {
         RegisterHotKey(R.panel, HK_CANCEL, 0, VK_ESCAPE);
         RegisterHotKey(R.panel, HK_STOP, MOD_CONTROL, VK_RETURN);
+        RegisterHotKey(R.panel, HK_PAUSE, MOD_CONTROL | MOD_SHIFT, 'P');
     } else {
         UnregisterHotKey(R.panel, HK_CANCEL);
         UnregisterHotKey(R.panel, HK_STOP);
+        UnregisterHotKey(R.panel, HK_PAUSE);
     }
 }
 
-/* the button of the panel: at its right */
-static RECT panel_button(void)
+/* the two buttons of the panel: pause/resume, then stop */
+static void panel_buttons(RECT *pause, RECT *stop)
 {
-    int b = px(30), x = R.bar.w - px(4) - b, y = (R.bar.h - b) / 2;
-    RECT r = {x, y, x + b, y + b};
-    return r;
+    int b = px(30), y = (R.bar.h - b) / 2;
+    int x = R.bar.w - px(4) - b;
+    *stop = (RECT){x, y, x + b, y + b};
+    x -= b + px(2);
+    *pause = (RECT){x, y, x + b, y + b};
 }
 
 /* the size of the file, in the unit that fits it */
@@ -125,14 +151,20 @@ static void panel_draw(void)
     Surf s = surf_img(&R.bar, 0, 0);
     d_fill(&s, rc, ui_pal[P_BG]);
     d_frame(&s, rc, 1, ui_pal[P_EDGE]);
-    RECT b = panel_button();
-    if (R.hover >= 0 || R.down >= 0)
-        d_fill(&s, rect_inflate(b, -px(2)), ui_pal[R.down >= 0 ? P_DOWN : P_HOVER]);
-    d_icon(&s, IC_OK, (float)(b.left + px(5)), (float)(b.top + px(5)), (float)px(20), ui_pal[P_ACCENT]);
+    RECT pause, stop;
+    panel_buttons(&pause, &stop);
+    RECT boxes[2] = {pause, stop};
+    for (int i = 0; i < 2; i++) {
+        if (R.hover == i || R.down == i)
+            d_fill(&s, rect_inflate(boxes[i], -px(2)), ui_pal[R.down == i ? P_DOWN : P_HOVER]);
+        d_icon(&s, i == 0 ? (R.paused ? IC_PLAY : IC_PAUSE) : IC_OK,
+               (float)(boxes[i].left + px(5)), (float)(boxes[i].top + px(5)), (float)px(20),
+               ui_pal[i == 0 ? P_ICON : P_ACCENT]);
+    }
 
     WCHAR size[32], t[160];
     size_text(size, COUNTOF(size), R.size);
-    int secs = (int)((now_ms() - R.start) / 1000.0);
+    int secs = (int)(((R.paused ? R.paused_at : now_ms()) - R.start - R.paused_total) / 1000.0);
     if (R.full)
         lstrcpynW(t, T(REC_FULL), COUNTOF(t));
     else
@@ -144,7 +176,7 @@ static void panel_draw(void)
     SetBkMode(R.bar.dc, TRANSPARENT);
     uint32_t note = R.full ? ui_pal[P_WARN] : ui_pal[P_NOTE];
     SetTextColor(R.bar.dc, RGB(note >> 16, note >> 8 & 255, note & 255));
-    RECT tr = {px(10), 0, b.left - px(6), rc.bottom};
+    RECT tr = {px(10), 0, pause.left - px(6), rc.bottom};
     DrawTextW(R.bar.dc, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(R.bar.dc, old);
     DeleteObject(f);
@@ -163,8 +195,11 @@ static void panel_paint(HWND h)
 static int panel_hit(LPARAM lp)
 {
     POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
-    RECT b = panel_button();
-    return PtInRect(&b, p) ? 0 : -1;
+    RECT pause, stop;
+    panel_buttons(&pause, &stop);
+    if (PtInRect(&stop, p)) return 0;
+    if (PtInRect(&pause, p)) return 1;
+    return -1;
 }
 
 /* ---- the picture ---- */
@@ -175,6 +210,105 @@ static void grab(void)
     HDC scr = GetDC(NULL);
     BitBlt(R.shot.dc, 0, 0, R.w, R.h, scr, R.rc.left, R.rc.top, SRCCOPY | CAPTUREBLT);
     ReleaseDC(NULL, scr);
+}
+
+static void cursor_load(HCURSOR cursor)
+{
+    RecCursor *c = &R.cur;
+    img_destroy(&c->image);
+    c->handle = cursor;
+    ICONINFO icon = {0};
+    if (!GetIconInfo(cursor, &icon))
+        return;
+    BITMAP bm = {0};
+    bool ok = GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof bm, &bm) != 0;
+    if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    int w = bm.bmWidth, h = icon.hbmColor ? bm.bmHeight : bm.bmHeight / 2;
+    if (!ok || w < 1 || h < 1 || w > 256 || h > 256)
+        return;
+    UINT dpi = (UINT)(96.f * R.s + 0.5f);
+    int tw = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
+    if (tw < 8 || tw > 256)
+        tw = w;
+    int th = MAXI(1, h * tw / w);
+    if (img_create(&c->image, tw, th)) {
+        c->hot_x = (int)((int64_t)icon.xHotspot * tw / w);
+        c->hot_y = (int)((int64_t)icon.yHotspot * th / h);
+    }
+}
+
+static void effects_update(double now)
+{
+    bool dl = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    bool dr = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    if (R.clicks_on && ((dl && !R.btn_l) || (dr && !R.btn_r))) {
+        POINT pt;
+        if (GetCursorPos(&pt)) {
+            for (int pass = 0; pass < 2; pass++) {
+                if ((pass == 0 && !(dl && !R.btn_l)) || (pass == 1 && !(dr && !R.btn_r)))
+                    continue;
+                int slot = 0;
+                double oldest = 1e30;
+                for (int i = 0; i < REC_MAX_RIPPLE; i++) {
+                    if (!R.rip[i].active) {
+                        slot = i;
+                        break;
+                    }
+                    if (R.rip[i].t0 < oldest) {
+                        oldest = R.rip[i].t0;
+                        slot = i;
+                    }
+                }
+                R.rip[slot] = (RecRipple){true, pass == 1, pt.x - R.rc.left, pt.y - R.rc.top, now};
+            }
+        }
+    }
+    R.btn_l = dl;
+    R.btn_r = dr;
+    for (int i = 0; i < REC_MAX_RIPPLE; i++)
+        R.rip[i].active = R.rip[i].active && R.clicks_on && now >= R.rip[i].t0 && now - R.rip[i].t0 < 360.0;
+}
+
+static void effects_draw(double now)
+{
+    if (R.cursor_on) {
+        CURSORINFO ci = {sizeof ci};
+        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+            if (ci.hCursor != R.cur.handle)
+                cursor_load(ci.hCursor);
+            RecCursor *c = &R.cur;
+            int cx = ci.ptScreenPos.x - R.rc.left - c->hot_x;
+            int cy = ci.ptScreenPos.y - R.rc.top - c->hot_y;
+            int left = MAXI(cx, 0), right = MINI(cx + c->image.w, R.w);
+            int top = MAXI(cy, 0), bottom = MINI(cy + c->image.h, R.h);
+            if (c->image.px && left < right && top < bottom) {
+                size_t bytes = (size_t)(right - left) * sizeof *R.shot.px;
+                for (int y = top; y < bottom; y++)
+                    memcpy(c->image.px + (size_t)(y - cy) * c->image.w + left - cx,
+                           R.shot.px + (size_t)y * R.w + left, bytes);
+                if (DrawIconEx(c->image.dc, 0, 0, ci.hCursor, c->image.w, c->image.h, 0, NULL, DI_NORMAL)) {
+                    GdiFlush();
+                    for (int y = top; y < bottom; y++)
+                        memcpy(R.shot.px + (size_t)y * R.w + left,
+                               c->image.px + (size_t)(y - cy) * c->image.w + left - cx, bytes);
+                }
+            }
+        }
+    }
+    Surf s = surf_img(&R.shot, 0, 0);
+    for (int i = 0; i < REC_MAX_RIPPLE; i++) {
+        RecRipple *rp = &R.rip[i];
+        if (!rp->active)
+            continue;
+        float t = (float)((now - rp->t0) / 360.0);
+        float ease = 1.f - (1.f - t) * (1.f - t);
+        float rad = (6.f + 22.f * ease) * R.s;
+        int alpha = CLAMPI((int)((1.f - t) * 225.f), 0, 255);
+        uint32_t col = rp->right ? 0xFF8C24u : 0x1A8CFFu;
+        d_disc(&s, (float)rp->x + 0.5f, (float)rp->y + 0.5f, rad, col, alpha / 4);
+        d_ellipse(&s, (float)rp->x + 0.5f, (float)rp->y + 0.5f, rad, rad, 2.2f * R.s, col, alpha);
+    }
 }
 
 /* The region, scaled down to the size of the picture: every pixel of the
@@ -207,8 +341,40 @@ static void scale_pixels(const uint32_t *src, int w, int h, uint32_t *dst, int s
 
 /* ---- the recording ---- */
 
+static bool flush_frame(int delay_cs)
+{
+    delay_cs = CLAMPI(delay_cs, 1, 65535);
+    if (!gif_patch_delay(&R.gif, delay_cs)) {
+        R.failed = true;
+        return false;
+    }
+    DWORD written = 0;
+    if (!WriteFile(R.file, R.gif.buf, (DWORD)R.gif.n, &written, NULL) || written != (DWORD)R.gif.n) {
+        R.failed = true;
+        return false;
+    }
+    R.size += written;
+    return true;
+}
+
+static void toggle_pause(void)
+{
+    double now = now_ms();
+    if (!R.paused) {
+        R.paused = true;
+        R.paused_at = now;
+    } else {
+        R.paused = false;
+        R.paused_total += now - R.paused_at;
+        R.frame_start += now - R.paused_at;
+    }
+    InvalidateRect(R.panel, NULL, FALSE);
+}
+
 static void tick(void)
 {
+    if (R.paused)
+        return;
     if (ov_active()) { /* a capture began: this one is over */
         rec_end(false);
         return;
@@ -217,24 +383,39 @@ static void tick(void)
         rec_end(false); /* the screen changed under the recording */
         return;
     }
+    double now = now_ms();
     grab();
+    effects_update(now);
+    effects_draw(now);
     if (R.sw != R.w || R.sh != R.h)
         scale_pixels(R.shot.px, R.w, R.h, R.small.px, R.sw, R.sh);
     const uint32_t *pixels = R.sw == R.w ? R.shot.px : R.small.px;
-    /* the delay of this frame: from its number, so that the total comes out
-     * right however many frames there are */
-    int delay = (int)((R.frames + 1) * 100.0 / R.fps + 0.5) - (int)(R.frames * 100.0 / R.fps + 0.5);
-    if (!gif_frame(&R.gif, pixels, R.sw, delay)) {
+    size_t bytes = (size_t)R.sw * R.sh * sizeof *pixels;
+    if (R.have_frame && memcmp(pixels, R.previous.px, bytes) == 0) {
+        InvalidateRect(R.panel, NULL, FALSE);
+        return;
+    }
+    if (R.have_frame) {
+        int delay = (int)((now - R.frame_start) / 10.0 + 0.5);
+        while (delay > 60000) {
+            if (!flush_frame(60000) || !gif_frame(&R.gif, R.previous.px, R.sw, 60000)) {
+                rec_end(true);
+                return;
+            }
+            delay -= 60000;
+        }
+        if (!flush_frame(delay)) {
+            rec_end(true);
+            return;
+        }
+    }
+    memcpy(R.previous.px, pixels, bytes);
+    if (!gif_frame(&R.gif, pixels, R.sw, 1)) {
         rec_end(false);
         return;
     }
-    DWORD written = 0;
-    if (!WriteFile(R.file, R.gif.buf, (DWORD)R.gif.n, &written, NULL) || written != (DWORD)R.gif.n) {
-        R.failed = true; /* the disk is full, or something like that: the file is kept */
-        rec_end(true);
-        return;
-    }
-    R.size += written;
+    R.have_frame = true;
+    R.frame_start = now;
     R.frames++;
     if (R.first) { /* the capture is off the screen now: the frames come every tick */
         R.first = false;
@@ -243,8 +424,6 @@ static void tick(void)
     if (R.size > MAX_FILE) { /* the file is as big as it may be: no more frames */
         R.full = true;
         KillTimer(R.panel, TIMER_GRAB);
-        InvalidateRect(R.panel, NULL, FALSE);
-        return;
     }
     InvalidateRect(R.panel, NULL, FALSE);
 }
@@ -261,6 +440,10 @@ static void rec_end(bool save)
         hotkeys(false);
     }
     if (save && R.file) {
+        if (R.have_frame) {
+            double end = R.paused ? R.paused_at : now_ms();
+            flush_frame((int)((end - R.frame_start) / 10.0 + 0.5));
+        }
         gif_end(&R.gif);
         DWORD written = 0;
         WriteFile(R.file, R.gif.buf, (DWORD)R.gif.n, &written, NULL);
@@ -279,6 +462,8 @@ static void rec_end(bool save)
     bool failed = R.failed, quiet = R.quiet;
     img_destroy(&R.shot);
     img_destroy(&R.small);
+    img_destroy(&R.previous);
+    img_destroy(&R.cur.image);
     img_destroy(&R.bar);
     gif_free(&R.gif);
     memset(&R, 0, sizeof R);
@@ -362,12 +547,18 @@ void rec_begin(void)
     Config c;
     config_load(&c);
     R.fps = kFps[c.fps];
+    R.cursor_on = c.rec_cursor;
+    R.clicks_on = c.rec_click_fx;
     R.on = true;
     if (!gif_begin(&R.gif, R.sw, R.sh, kColours[c.colours]) || !img_create(&R.shot, w, h)) {
         rec_end(false);
         return;
     }
     if ((R.sw != w || R.sh != h) && !img_create(&R.small, R.sw, R.sh)) {
+        rec_end(false);
+        return;
+    }
+    if (!img_create(&R.previous, R.sw, R.sh)) {
         rec_end(false);
         return;
     }
@@ -388,7 +579,7 @@ void rec_begin(void)
     MONITORINFO mi = {sizeof mi};
     GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT *mon = &mi.rcMonitor;
-    int pw = px(300), ph = px(34), gap = px(6);
+    int pw = px(340), ph = px(34), gap = px(6);
 
     /* the frame: a ring just outside the region, so that what is being
      * recorded is seen (the shape of scroll.c's) */
@@ -455,6 +646,8 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             rec_end(true);
         else if (wp == HK_CANCEL)
             rec_end(false);
+        else if (wp == HK_PAUSE)
+            toggle_pause();
         return 0;
     case WM_MOUSEMOVE: {
         if (R.moving) { /* the panel is dragged by its body */
@@ -502,8 +695,10 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int at = panel_hit(lp), was = R.down;
         R.down = -1;
         InvalidateRect(h, NULL, FALSE);
-        if (at >= 0 && at == was)
-            rec_end(true);
+        if (at >= 0 && at == was) {
+            if (at == 0) rec_end(true);
+            else toggle_pause();
+        }
         return 0;
     }
     }

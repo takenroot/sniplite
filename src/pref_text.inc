@@ -35,6 +35,8 @@ X(P_OCR_PORTABLE, "便携版从程序旁的 ocr 文件夹加载离线模型。�
 #if !defined(SETUP) && !defined(CONSOLE)
 X(P_RANDOM_MOSAIC, "随机马赛克", "隨機馬賽克", "Random mosaic", "ランダムモザイク", "무작위 모자이크", "Mosaïque aléatoire", "Zufallsmosaik", "Mosaico aleatorio")
 X(P_REC_BORDER, "显示录屏边框", "顯示錄影邊框", "Show recording border", "録画範囲の枠を表示", "녹화 영역 테두리 표시", "Afficher le cadre d’enregistrement", "Aufnahmerahmen anzeigen", "Mostrar el borde de grabación")
+X(P_REC_CURSOR, "录制鼠标指针", "錄製滑鼠游標", "Record cursor", "カーソルを録画", "커서 녹화", "Capturer le curseur", "Cursor aufnehmen", "Grabar cursor")
+X(P_REC_CLICKS, "点击高亮", "點擊高亮", "Click highlight", "クリック強調", "클릭 강조", "Surligner les clics", "Klick hervorheben", "Resaltar clics")
 X(P_FINE_SIZE, "拖动或滚轮调节", "拖曳或滾輪調整", "Drag or scroll to adjust", "ドラッグまたはホイールで調整", "드래그 또는 휠로 조절", "Glisser ou défiler", "Ziehen oder scrollen", "Arrastra o gira la rueda")
 X(P_CONFIG_LOCATION, "如果目录中已有 sniplite.ini，将使用该文件。否则会复制当前配置。", "若資料夾中已有 sniplite.ini，將使用該檔案。否則會複製目前設定。", "Use the folder's existing sniplite.ini, or copy your current settings there.", "フォルダーに sniplite.ini があれば使用し、なければ現在の設定をコピーします。", "폴더에 sniplite.ini가 있으면 해당 파일을 사용하고, 없으면 현재 설정을 복사합니다.", "Si le dossier contient un fichier sniplite.ini, il sera utilisé. Sinon, les paramètres actuels seront copiés.", "Eine vorhandene sniplite.ini wird verwendet. Sonst werden die aktuellen Einstellungen in den Ordner kopiert.", "Si la carpeta contiene un archivo sniplite.ini, se usará ese archivo. Si no, se copiarán los ajustes actuales.")
 X(P_FPS, "帧率", "影格率", "Frame rate", "フレームレート", "프레임 속도", "Fréquence d’images", "Bildrate", "Fotogramas por segundo")

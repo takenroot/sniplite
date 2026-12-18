@@ -201,7 +201,7 @@ void config_defaults(Config *c)
     c->recording = (RecOptions){30, REC_QUALITY_AUTO, 8000};
     c->rec_border = true;
     c->rec_cursor = true;
-    c->rec_click_fx = false;
+    c->rec_click_fx = true;
     c->rec_countdown = 3;
     c->rec_audio = REC_AUD_OFF;
     c->fps = 1; /* 15 frames a second */

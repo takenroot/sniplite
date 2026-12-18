@@ -289,6 +289,8 @@ static int compose_page(int which, int width, bool create)
             f->y = before;
         pair(f, P_FPS_LABEL, T(P_FPS), PREF_FPS, ROW_COMBO, NULL);
         pair(f, PREF_QUALITY_LABEL, T(P_PALETTE), PREF_QUALITY, ROW_COMBO, NULL);
+        full(f, PREF_REC_CURSOR, ROW_CHECK, T(P_REC_CURSOR), 32);
+        full(f, PREF_REC_CLICKS, ROW_CHECK, T(P_REC_CLICKS), 32);
         full(f, PREF_RECORD_KEYS, ROW_ACTION, T(P_RECORD_KEYS), 32);
         break;
     case PG_PICKER:
