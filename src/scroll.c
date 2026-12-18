@@ -39,14 +39,11 @@
 
 #define LONG_CLASS L"sniplite.long"
 #define STRIPS 8
-#define GRAY_COLS 32
 #define MAX_ROWS 32000        /* of the long picture */
 #define MAX_PIXELS 40000000   /* and of its size: 160 MB */
 #define TICK_MS 30
 #define TICK_QUIET_MS 120     /* while nothing changes */
 #define TIMER_GRAB 1
-#define TIMER_AUTO 2
-#define AUTO_STEP_MS 1100     /* a wheel step, then time for the page to settle */
 #define HK_CANCEL 1
 #define HK_DONE 2
 #define HK_SAVE 3
@@ -58,7 +55,6 @@ typedef struct {
 } Slot;
 
 enum { BT_OCR, BT_OCRCOPY, BT_EDIT, BT_PIN, BT_SAVE, BT_CLOSE, BT_OK, BT_COUNT };
-#define BT_AUTO 100      /* the status side of the bar: click to pause or resume */
 static const int kIcon[BT_COUNT] = {IC_OCR, IC_OCRCOPY, IC_PEN, IC_PIN, IC_SAVE, IC_CLOSE, IC_OK};
 static const int kActionText[BT_COUNT] = {S_TIP_OCR, S_TIP_OCRCOPY, S_LONG_EDIT, S_TIP_PIN, S_TIP_SAVE, S_TIP_QUIT, S_TIP_COPY};
 static const int kActionOrder[BT_COUNT] = {BT_OK, BT_SAVE, BT_PIN, BT_EDIT, BT_OCR, BT_OCRCOPY, BT_CLOSE};
@@ -81,8 +77,6 @@ static struct {
     int pos;          /* the canvas row at the top of the last frame that fitted */
     uint32_t *chash;  /* STRIPS hashes per canvas row */
     uint32_t *fhash, *phash; /* per row of this frame, of the one before */
-    uint8_t *gray_cur, *gray_prev; /* GRAY_COLS luminance samples per row */
-    bool moved_since_step;
     int x0, sw;       /* the strips: first column, width */
     Slot *table;
     int tsize;
@@ -99,16 +93,8 @@ static struct {
     int hover, down;  /* the bar's button under the mouse, pressed; -1 none */
     bool tracking, enter_key, esc_key, save_key;
     Binding save;
-    bool auto_on, auto_paused, auto_done, auto_manual; /* the page is scrolled for the user */
-    int auto_rows;    /* rows when the last wheel step was sent */
-    int auto_delta;   /* rows the last wheel step moved the page */
-    int auto_miss;    /* steps that brought nothing new */
-    bool auto_sent;
-    bool auto_moved;  /* a step of this run brought new rows: steps that bring none mean the end */
-    HWND target;
+    HWND target;      /* the window under the region's center: occlusion reference */
     DWORD target_pid;
-    bool cursor_saved; /* the wheel needs the cursor over the page: it was moved once */
-    POINT cursor_at;
     uint64_t settle;  /* no grab before this tick: the page is still moving */
 } L;
 static unsigned begun; /* long screenshots so far: one that waited for a dialog can tell whether it is still the one */
@@ -152,6 +138,7 @@ static inline Slot *slot_of(uint32_t key)
     return &L.table[i];
 }
 
+static int dbg_most, dbg_next; static char dbg_path;
 /* Where on the canvas this frame's top row is; false when it cannot be told. */
 static bool place(int *at)
 {
@@ -187,8 +174,7 @@ static bool place(int *at)
             }
         }
     }
-    int min_move = L.auto_on && L.auto_delta ? MAXI(8, L.auto_delta / 3) : 0;
-    int best = -1, most = 0, next = 0, fbest = -1, fmost = 0, fnext = 0, need = MAXI(16, h / 8);
+    int best = -1, most = 0, next = 0, need = MAXI(16, h / 8);
     for (int i = 0; i < nbin; i++) {
         if (L.vote[i] > most) {
             next = most;
@@ -197,31 +183,9 @@ static bool place(int *at)
         } else if (L.vote[i] > next) {
             next = L.vote[i];
         }
-        int ati = base + i;
-        if (L.auto_on && ati > L.pos && ati - L.pos >= min_move) {
-            if (L.vote[i] > fmost) {
-                fnext = fmost;
-                fbest = i;
-                fmost = L.vote[i];
-            } else if (L.vote[i] > fnext) {
-                fnext = L.vote[i];
-            }
-        }
-    }
-    bool upward = best >= 0 && base + best < L.pos && most >= need && most >= 2 * next;
-    if (L.auto_on && !upward) {
-        best = fbest, most = fmost, next = fnext;
     }
     bool clear = most >= need && most >= 2 * next;
-    /* A page that repeats (the same bands, the same table rows) can leave a second
-     * position close behind. Going down, the page can only have moved forward: take
-     * the best one there. */
-    if (L.auto_on && most >= MAXI(16, need / 2) && most > next && best >= 0 && base + best > L.pos)
-        clear = true;
-    /* A narrow text column or wide margins can produce fewer than h/8 votes;
-     * a decisive winner is still a valid placement. */
-    if (!clear && best >= 0 && most >= 12 && most >= 4 * next)
-        clear = true;
+    dbg_most = most; dbg_next = next; dbg_path = 'v';
     if (clear) {
         *at = base + best;
         return true;
@@ -237,60 +201,11 @@ static bool place(int *at)
         all += STRIPS;
     }
     *at = L.pos;
-    /* Blank margins and fixed chrome match at the old position even after a
-     * large jump. Only treat the frame as unmoved when nearly all rows agree. */
-    return all && same * 8 >= all * 7;
-}
-
-static inline uint8_t lum_of(uint32_t c)
-{
-    return (uint8_t)(((c >> 16 & 255) * 77 + (c >> 8 & 255) * 150 + (c & 255) * 29) >> 8);
-}
-
-static void gray_frame(uint8_t *out)
-{
-    int span = STRIPS * L.sw;
-    for (int y = 0; y < L.h; y++) {
-        const uint32_t *row = L.shot.px + (size_t)y * L.w + L.x0;
-        for (int c = 0; c < GRAY_COLS; c++)
-            out[(size_t)y * GRAY_COLS + c] = lum_of(row[(int)((int64_t)c * span / GRAY_COLS)]);
-    }
-}
-
-/* When rare-row voting is inconclusive (narrow text, wide margins, or a tiny
- * smooth-scroll step), match the overlap directly by luminance SAD. */
-static bool sad_place(int *at)
-{
-    if (!L.gray_cur || !L.gray_prev)
-        return false;
-    int h = L.h, max_d = h / 4;
-    long best = -1, second = -1, zero = -1;
-    int best_d = 0;
-    for (int d = -max_d; d <= max_d; d++) {
-        int y0 = MAXI(0, -d), y1 = MINI(h, h - d);
-        if (y1 - y0 < h / 4)
-            continue;
-        long sad = 0;
-        for (int y = y0; y < y1; y++) {
-            const uint8_t *a = L.gray_cur + (size_t)(y + d) * GRAY_COLS;
-            const uint8_t *b = L.gray_prev + (size_t)y * GRAY_COLS;
-            for (int c = 0; c < GRAY_COLS; c++)
-                sad += abs((int)a[c] - (int)b[c]);
-        }
-        if (d == 0)
-            zero = sad;
-        if (best < 0 || sad < best) {
-            second = best;
-            best = sad;
-            best_d = d;
-        } else if (sad > best && (second < 0 || sad < second)) {
-            second = sad;
-        }
-    }
-    if (best_d != 0 && zero > 0 && best * 2 + 12 < zero && second > 0 && best * 5 <= second * 3) {
-        *at = L.pos + best_d;
+    if (all && same * 4 >= all) {
+        dbg_path = 'u';
         return true;
     }
+    dbg_path = 'l';
     return false;
 }
 
@@ -366,14 +281,6 @@ static void bar_text(WCHAR *t, int cap, uint32_t *color)
         *color = ui_pal[P_WARN];
     } else if (L.full) {
         lstrcpynW(t, T(LONG_FULL), cap);
-    } else if (L.auto_on) {
-        lstrcpynW(t, T(LONG_AUTO), cap);
-    } else if (L.auto_done) {
-        lstrcpynW(t, T(LONG_AUTO_END), cap);
-    } else if (L.auto_manual) {
-        lstrcpynW(t, T(LONG_AUTO_MANUAL), cap);
-    } else if (L.auto_paused) {
-        lstrcpynW(t, T(LONG_AUTO_PAUSED), cap);
     } else if (L.rows <= L.h) {
         lstrcpynW(t, T(LONG_HINT), cap);
     } else {
@@ -479,8 +386,6 @@ static void bar_draw(void)
     Surf s = surf_img(&L.barimg, 0, 0);
     d_fill(&s, rc, ui_pal[P_BG]);
     d_frame(&s, rc, px(1), ui_pal[P_ICON_OFF]);
-    if (L.target && L.hover == BT_AUTO)
-        d_fill(&s, rect_inflate(L.status, -px(2)), ui_pal[L.down == BT_AUTO ? P_DOWN : P_HOVER]);
     for (int i = 0; i < BT_COUNT; i++) {
         RECT b = L.button[i];
         if (IsRectEmpty(&b))
@@ -590,8 +495,6 @@ static void view_paint(HWND h)
     EndPaint(h, &ps);
 }
 
-static void auto_stop(bool done, bool manual);
-
 /* Join within the overlap, away from either viewport edge. Fixed full-width
  * headers and footers further restrict which rows both frames saw cleanly. */
 static bool extend_frame(int at)
@@ -641,22 +544,9 @@ static bool stitch_frame(void)
         return false;
     } else {
         int at, old_pos = L.pos, origin = L.first_row;
-        L.moved_since_step = true;
-        bool found = place(&at);
-        if (!found || (at == old_pos && memcmp(L.fhash, L.phash, (size_t)L.h * STRIPS * 4) != 0)) {
-            int sat = old_pos;
-            if (sad_place(&sat)) {
-                at = sat;
-                found = true;
-            }
-        }
-        L.lost = !found;
+        L.lost = !place(&at);
         if (!L.lost && at != old_pos) {
-            if (L.auto_on && at < old_pos)
-                auto_stop(false, true);
             if (extend_frame(at)) {
-                if (L.auto_on && at > old_pos)
-                    L.auto_delta = at - old_pos;
                 L.pos = CLAMPI(at + origin - L.first_row, 0, L.rows - L.h);
             } else {
                 L.lost = true;
@@ -666,12 +556,6 @@ static bool stitch_frame(void)
     uint32_t *old = L.phash;
     L.phash = L.fhash;
     L.fhash = old;
-    if (L.gray_cur && L.gray_prev) {
-        gray_frame(L.gray_cur);
-        uint8_t *g = L.gray_prev;
-        L.gray_prev = L.gray_cur;
-        L.gray_cur = g;
-    }
     return true;
 }
 
@@ -685,15 +569,12 @@ static void stitch_free(void)
     img_destroy(&L.shot);
     mem_free(L.fhash);
     mem_free(L.phash);
-    mem_free(L.gray_cur);
-    mem_free(L.gray_prev);
     mem_free(L.table);
     mem_free(L.vote);
     L.canvas = NULL;
     L.chash = L.fhash = L.phash = NULL;
     L.table = NULL;
     L.vote = NULL;
-    L.gray_cur = L.gray_prev = NULL;
 }
 
 /* a region w by h: everything the stitching needs, the canvas empty */
@@ -718,11 +599,9 @@ static bool stitch_start(int w, int h)
     L.chash = L.hash_reserve ? L.hash_reserve + headroom * STRIPS : NULL;
     L.fhash = mem_alloc((size_t)h * STRIPS * sizeof(uint32_t));
     L.phash = mem_alloc((size_t)h * STRIPS * sizeof(uint32_t));
-    L.gray_cur = mem_alloc((size_t)h * GRAY_COLS);
-    L.gray_prev = mem_alloc((size_t)h * GRAY_COLS);
     L.table = mem_alloc((size_t)L.tsize * sizeof(Slot));
     L.vote = mem_alloc((size_t)(2 * h + 1) * sizeof(int));
-    return L.canvas && L.chash && L.fhash && L.phash && L.gray_cur && L.gray_prev && L.table && L.vote && img_create(&L.shot, w, h);
+    return L.canvas && L.chash && L.fhash && L.phash && L.table && L.vote && img_create(&L.shot, w, h);
 }
 
 static void long_end(bool opening_editor);
@@ -734,8 +613,6 @@ static void reading_end(void)
 {
     L.reading = false;
     hotkeys(true);
-    if (L.auto_on)
-        SetTimer(L.bar, TIMER_AUTO, AUTO_STEP_MS, NULL);
     SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
     InvalidateRect(L.bar, NULL, FALSE);
 }
@@ -759,8 +636,6 @@ static void tick(void)
     L.grab_failed = !grab();
     bool occluded = !L.grab_failed && region_occluded();
     if (occluded) {
-        if (L.auto_on)
-            auto_stop(false, false);
         if (!L.lost) {
             L.lost = true;
             InvalidateRect(L.bar, NULL, FALSE);
@@ -769,11 +644,11 @@ static void tick(void)
         }
     }
     if (L.grab_failed || occluded || !stitch_frame()) {
-        if (++L.quiet == 12 && !L.auto_on)
+        if (++L.quiet == 12)
             SetTimer(L.bar, TIMER_GRAB, TICK_QUIET_MS, NULL);
         return;
     }
-    if (L.quiet >= 12 || was_first || L.auto_on)
+    if (L.quiet >= 12 || was_first)
         SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
     L.quiet = 0;
     if (L.view && (rows != L.rows || pos != L.pos || was_lost != L.lost))
@@ -786,8 +661,7 @@ static void tick(void)
         HANDLE f = CreateFileW(dbg, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             char line[160];
-            int n = wsprintfA(line, "rows=%d pos=%d lost=%d moved=%d auto=%d\r\n",
-                              L.rows, L.pos, L.lost, L.moved_since_step, L.auto_on);
+            int n = wsprintfA(line, "rows=%d pos=%d lost=%d path=%c most=%d next=%d\r\n", L.rows, L.pos, L.lost, dbg_path, dbg_most, dbg_next);
             DWORD wr; WriteFile(f, line, n, &wr, NULL); CloseHandle(f);
         }
     }
@@ -800,146 +674,7 @@ static int bar_hit(LPARAM lp)
         if (PtInRect(&L.button[i], p))
             return i;
     }
-    if (PtInRect(&L.status, p))
-        return BT_AUTO;
     return -1;
-}
-
-/* ---- automatic scrolling ---- */
-
-static POINT region_center(void)
-{
-    return (POINT){L.rc.left + L.w / 2, L.rc.top + L.h / 2};
-}
-
-static HWND window_at(POINT point)
-{
-    return GetAncestor(WindowFromPoint(point), GA_ROOT);
-}
-
-static bool target_ready(POINT center)
-{
-    DWORD pid = 0;
-    return L.target && window_at(center) == L.target &&
-           GetAncestor(GetForegroundWindow(), GA_ROOT) == L.target &&
-           GetWindowThreadProcessId(L.target, &pid) && pid == L.target_pid;
-}
-
-static void restore_cursor(void)
-{
-    if (!L.cursor_saved)
-        return;
-    POINT c, center = region_center();
-    if (GetCursorPos(&c) && c.x == center.x && c.y == center.y && target_ready(center))
-        SetCursorPos(L.cursor_at.x, L.cursor_at.y);
-    L.cursor_saved = false;
-}
-
-static void auto_stop(bool done, bool manual)
-{
-    restore_cursor();
-    L.auto_on = false;
-    L.auto_done = done;
-    L.auto_manual = manual;
-    L.auto_paused = !done && !manual;
-    if (L.bar) {
-        KillTimer(L.bar, TIMER_AUTO);
-        SetTimer(L.bar, TIMER_GRAB, TICK_QUIET_MS, NULL);
-        InvalidateRect(L.bar, NULL, FALSE);
-    }
-}
-
-static void auto_toggle(void)
-{
-    if (L.auto_on) {
-        auto_stop(false, false);
-        return;
-    }
-    if (!L.target)
-        return;
-    L.auto_on = true;
-    L.auto_paused = L.auto_done = L.auto_manual = false;
-    L.auto_miss = 0;
-    L.auto_delta = 0;
-    L.auto_sent = L.auto_moved = false;
-    L.auto_rows = L.rows;
-    SetTimer(L.bar, TIMER_AUTO, 250, NULL);
-    SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
-    InvalidateRect(L.bar, NULL, FALSE);
-}
-
-/* Move the pointer at most once, only to the window whose pixels are being captured. */
-static bool auto_wheel(void)
-{
-    POINT center = region_center(), c;
-    if (!target_ready(center) || !GetCursorPos(&c))
-        return false;
-    if (!PtInRect(&L.rc, c) || window_at(c) != L.target) {
-        if (L.auto_sent || L.cursor_saved || !SetCursorPos(center.x, center.y))
-            return false;
-        L.cursor_at = c;
-        L.cursor_saved = true;
-        if (!GetCursorPos(&c) || c.x != center.x || c.y != center.y || !target_ready(center))
-            return false;
-    }
-    /* Small steps: consecutive frames need enough rows in common to stitch them. */
-    int notches = CLAMPI(L.h / 500, 1, 2);
-    INPUT in = {0};
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-    in.mi.mouseData = (DWORD)(-WHEEL_DELTA * notches);
-    return SendInput(1, &in, sizeof in) == 1; /* refused: another desktop has the input, or a program above us */
-}
-
-static void auto_step(void)
-{
-    if (!L.on || !L.auto_on || L.reading)
-        return;
-    if (L.full) {
-        auto_stop(false, false);
-        return;
-    }
-    if (L.first || L.grab_failed) {
-        SetTimer(L.bar, TIMER_AUTO, 250, NULL);
-        return;
-    }
-    if (L.lost) { /* the frame no longer fits: let the user bring it back by hand */
-        auto_stop(false, false);
-        return;
-    }
-    if (L.auto_sent) {
-        if (L.rows == L.auto_rows) {
-            /* Only a motionless screen means the bottom of the page; a moving
-             * screen whose rows did not grow is a stitch miss, not the end. */
-            if (!L.moved_since_step) {
-                if (++L.auto_miss >= 3) {
-                    auto_stop(L.auto_moved, !L.auto_moved);
-                    return;
-                }
-            } else {
-                L.auto_miss = 0;
-                if (L.lost) {
-                    auto_stop(false, false);
-                    return;
-                }
-            }
-        } else {
-            L.auto_miss = 0;
-            L.auto_moved = true;
-        }
-    }
-    L.moved_since_step = false;
-    L.auto_rows = L.rows;
-    if (!auto_wheel()) {
-        auto_stop(false, true);
-        return;
-    }
-    L.auto_sent = true;
-    /* Let the wheel reach the page, then keep sampling through smooth scrolling
-     * instead of discarding every intermediate frame for 800 ms. */
-    L.settle = GetTickCount64() + 80;
-    SetTimer(L.bar, TIMER_AUTO, AUTO_STEP_MS, NULL);
-    SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
 }
 
 static LRESULT CALLBACK long_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -968,10 +703,7 @@ static LRESULT CALLBACK long_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (L.saving)
             return 0;
-        if (wp == TIMER_AUTO)
-            auto_step();
-        else
-            tick();
+        tick();
         return 0;
     case WM_HOTKEY:
         if (wp == HK_DONE && L.enter_key && lp == MAKELPARAM(0, VK_RETURN))
@@ -1050,11 +782,9 @@ static void long_end(bool opening_editor)
 {
     if (!L.on)
         return;
-    restore_cursor();
     L.on = false;
     if (L.bar) {
         KillTimer(L.bar, TIMER_GRAB);
-        KillTimer(L.bar, TIMER_AUTO);
         hotkeys(false);
     }
     if (L.reading)
@@ -1091,15 +821,11 @@ static void long_text(bool panel)
         reading_end();
         return;
     }
-    bool auto_was = L.auto_on;
-    KillTimer(L.bar, TIMER_AUTO); /* the text panel owns the picture while it is open */
     RECT beside = L.rc, view;
     if (L.view && GetWindowRect(L.view, &view))
         beside = rect_union(beside, view);
     bool sent = ocr_picture(L.canvas, L.w, L.rows, beside, panel ? L.bar : NULL);
     if (!sent) { /* The picture stays if OCR is unavailable or cannot accept it. */
-        if (auto_was)
-            SetTimer(L.bar, TIMER_AUTO, AUTO_STEP_MS, NULL);
         MessageBeep(MB_ICONWARNING);
         return;
     }
@@ -1120,10 +846,6 @@ static void long_done(int button, int source)
 {
     if (!L.on || L.saving)
         return;
-    if (button == BT_AUTO) {
-        auto_toggle();
-        return;
-    }
     if (button == BT_CLOSE && !L.first && L.rows) { /* a picture would be lost: the user may be asked first */
         unsigned mine = begun;
         bool keys = !L.reading;
@@ -1157,10 +879,7 @@ static void long_done(int button, int source)
         L.reading = false;
         hotkeys(true); /* as long_end and the save dialog expect them */
     }
-    L.auto_on = false;
-    L.auto_paused = true;
     KillTimer(L.bar, TIMER_GRAB);
-    KillTimer(L.bar, TIMER_AUTO);
     HWND daemon = *(HWND *)(O + OV_DAEMON);
     bool done; /* false: the dialog was cancelled, or the pin or the copy failed */
     CaptureCopy copied = COPY_NO_OUTPUT;
@@ -1221,7 +940,7 @@ static void long_done(int button, int source)
 }
 
 /* The overlay's top-to-bottom window list was captured before it took the focus. */
-static void select_auto_target(POINT point)
+static void select_target(POINT point)
 {
     typedef struct { HWND hwnd; RECT bounds; } CaptureWindow;
     _Static_assert(sizeof(CaptureWindow) == WIN_BYTES && offsetof(CaptureWindow, bounds) == WIN_RC, "capture window layout");
@@ -1259,9 +978,7 @@ bool long_begin(void)
     L.save = scroll_save_binding();
     L.hover = L.down = -1;
     L.on = true;
-    select_auto_target(mid);
-    L.auto_on = L.target != NULL;
-    L.auto_manual = !L.auto_on;
+    select_target(mid);
     if (!stitch_start(w, h)) {
         long_end(false);
         return false;
@@ -1327,10 +1044,6 @@ bool long_begin(void)
     int round = 2; /* DWMWCP_ROUND, Windows 11; ignored before */
     DwmSetWindowAttribute(L.bar, 33, &round, sizeof round);
     hotkeys(true);
-    if (L.auto_on && !SetTimer(L.bar, TIMER_AUTO, 800, NULL)) {
-        L.auto_on = false;
-        L.auto_manual = true;
-    }
     long_show(SW_SHOWNOACTIVATE);
     capture_note(END_LONG, NULL, true);
     return true;
