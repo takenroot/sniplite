@@ -34,7 +34,7 @@
 - **Édition** : modifiez vos annotations après coup et ajustez l'ordre des calques
 - **OCR** : reconnaissance hors ligne de texte et tableaux (en option)
 - **Capture longue** : défilement auto et assemblage en direct
-- **Enregistrement** : capture vidéo de zone en MP4, WMV et GIF
+- **Enregistrement** : capture vidéo de zone en GIF
 - **Propre** : gratuit, open source, sans pub ni télémétrie
 - **Multilingue** : 8 langues intégrées, suit Windows par défaut
 
@@ -73,7 +73,7 @@ Mises à jour, lancement au démarrage et téléchargement intégré de l'OCR so
 | `Ctrl+S` | Enregistrer |
 | `Ctrl+T` / `Clic central` | Épingler directement |
 | `Ctrl+L` | Capture longue |
-| `Ctrl+Shift+R` | Enregistrer l'écran (MP4 / WMV / GIF) |
+| 工具栏 → GIF | 将所选区域录制为 GIF |
 | `Esc` | Annuler |
 
 Clic droit sur l'icône de la barre d'état → **Préférences** pour tous les raccourcis et options. Presque tout est modifiable.

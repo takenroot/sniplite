@@ -412,54 +412,31 @@ static void layout_record_page(HWND p)
     }
 }
 
-static void show_record_quality(HWND p)
-{
-    bool video = S.cfg.rec_format != REC_FORMAT_GIF;
-    int qids[] = {PREF_QUALITY_LABEL, PREF_QUALITY};
-    for (int i = 0; i < COUNTOF(qids); i++)
-        ShowWindow(GetDlgItem(p, qids[i]), video ? SW_SHOWNA : SW_HIDE);
-    int ids[] = {PREF_RATE_LABEL, PREF_RATE, PREF_RATE_APPLY};
-    for (int i = 0; i < COUNTOF(ids); i++)
-        ShowWindow(GetDlgItem(p, ids[i]),
-                   (video && S.cfg.recording.quality == REC_QUALITY_CUSTOM) ? SW_SHOWNA : SW_HIDE);
-    layout_record_page(p);
-}
-
-static void show_record_fps(HWND p)
-{
-    SendDlgItemMessageW(p, PREF_FPS, CB_RESETCONTENT, 0, 0);
-    for (int i = 0; i < rec_fps_count(S.cfg.rec_format); i++) {
-        WCHAR rate[16];
-        wsprintfW(rate, L"%d FPS", rec_frame_rates[i]);
-        SendDlgItemMessageW(p, PREF_FPS, CB_ADDSTRING, 0, (LPARAM)rate);
-    }
-    int fps = rec_fps_for_format(S.cfg.rec_format, S.cfg.recording.fps);
-    SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, rec_fps_index(fps), 0);
-}
-
 static void show_record_options(HWND p)
 {
-    CheckDlgButton(p, PREF_REC_BORDER, S.cfg.rec_border ? BST_CHECKED : BST_UNCHECKED);
-    SetDlgItemInt(p, PREF_RATE, S.cfg.recording.kbps, FALSE);
-    show_record_fps(p);
-    SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.recording.quality, 0);
-    show_record_quality(p);
+    WCHAR text[24];
+    SendDlgItemMessageW(p, PREF_FPS, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < FPS_COUNT; i++) {
+        wsprintfW(text, L"%d FPS", kFps[i]);
+        SendDlgItemMessageW(p, PREF_FPS, CB_ADDSTRING, 0, (LPARAM)text);
+    }
+    SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, S.cfg.fps, 0);
+    SendDlgItemMessageW(p, PREF_QUALITY, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < COLOURS_COUNT; i++) {
+        wsprintfW(text, L"%d", kColours[i]);
+        SendDlgItemMessageW(p, PREF_QUALITY, CB_ADDSTRING, 0, (LPARAM)text);
+    }
+    SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.colours, 0);
 }
 
 static void sync_record_preferences(const Config *fresh)
 {
-    bool format_changed = fresh->rec_format != S.cfg.rec_format;
-    if (!format_changed && fresh->recording.fps == S.cfg.recording.fps)
+    if (fresh->fps == S.cfg.fps && fresh->colours == S.cfg.colours)
         return;
-    S.saved.rec_format = S.cfg.rec_format = fresh->rec_format;
-    S.saved.recording.fps = S.cfg.recording.fps = fresh->recording.fps;
-    HWND p = S.page[PG_RECORD];
-    if (p) {
-        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, fresh->rec_format, 0);
-        show_record_fps(p);
-        if (format_changed)
-            show_record_quality(p);
-    }
+    S.saved.fps = S.cfg.fps = fresh->fps;
+    S.saved.colours = S.cfg.colours = fresh->colours;
+    if (S.page[PG_RECORD])
+        show_record_options(S.page[PG_RECORD]);
 }
 
 static void show_rec_dir(void)
@@ -929,29 +906,17 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                   : id == IDC_DETECT         ? &S.cfg.detect
                   : id == IDC_NAME           ? &S.cfg.name
                   : id == IDC_APP_TITLE      ? &S.cfg.app_title
-                  : id == PREF_REC_FORMAT    ? &S.cfg.rec_format
-                  : id == PREF_QUALITY       ? &S.cfg.recording.quality
-                  : id == PREF_FPS           ? &S.cfg.recording.fps
+                  : id == PREF_FPS           ? &S.cfg.fps
+                  : id == PREF_QUALITY       ? &S.cfg.colours
                                              : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
         bool committed = code == CBN_SELENDOK || (code == CBN_SELCHANGE && !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0));
         if (committed && i >= 0) {
-            if (id == PREF_FPS && i >= rec_fps_count(S.cfg.rec_format))
+            if (*choice == i)
                 return;
-            int next = id == PREF_FPS ? rec_frame_rates[i] : i;
-            if (*choice == next)
-                return;
-            bool was_custom = S.cfg.recording.quality == REC_QUALITY_CUSTOM;
-            bool was_gif = S.cfg.rec_format == REC_FORMAT_GIF;
-            *choice = next;
-            if (id == PREF_REC_FORMAT)
-                S.cfg.recording.fps = rec_fps_for_format(next, S.cfg.recording.fps);
+            *choice = i;
             apply();
-            if (id == PREF_REC_FORMAT && was_gif != (S.cfg.rec_format == REC_FORMAT_GIF))
-                show_record_options(page);
-            else if (id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM))
-                show_record_quality(page);
             if (id == IDC_THEME) {
                 pref_palette();
                 RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
@@ -1215,11 +1180,9 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             S.cfg.also_save = d.also_save;
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
         } else if (page == S.page[PG_RECORD]) {
-            S.cfg.rec_format = d.rec_format;
-            S.cfg.recording = d.recording;
-            S.cfg.rec_border = d.rec_border;
+            S.cfg.fps = d.fps;
+            S.cfg.colours = d.colours;
             show_record_options(page);
-            SendDlgItemMessageW(page, PREF_REC_FORMAT, CB_SETCURSEL, d.rec_format, 0);
             S.cfg.rec_dir[0] = 0;
             S.custom = false;
             show_rec_dir();
@@ -1763,13 +1726,6 @@ static void populate_page(int i)
         break;
     case PG_RECORD:
         add_pref_tip(p, IDC_SAVE_LABEL, S.shared_path);
-        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264)");
-        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
-        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"GIF");
-        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
-        const int quality[REC_QUALITY_COUNT] = {S_P_QUALITY_AUTO, S_P_QUALITY_SMALL, S_P_QUALITY_HIGH, S_P_QUALITY_CUSTOM};
-        for (int i = 0; i < COUNTOF(quality); i++)
-            SendDlgItemMessageW(p, PREF_QUALITY, CB_ADDSTRING, 0, (LPARAM)g_tr[quality[i]]);
         show_record_options(p);
         show_save_dir();
         show_rec_dir();

@@ -204,6 +204,8 @@ void config_defaults(Config *c)
     c->rec_click_fx = false;
     c->rec_countdown = 3;
     c->rec_audio = REC_AUD_OFF;
+    c->fps = 1; /* 15 frames a second */
+    c->colours = 0; /* 256 colours */
 }
 
 void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
@@ -213,6 +215,8 @@ static const WCHAR *kHkKeys[HK_COUNT] = {NULL,           L"hotkey",        L"cop
                                          L"ocr_hotkey",   L"ocr_copy_hotkey", L"window_hotkey", L"long_hotkey"};
 static const WCHAR *kThemes[] = {L"auto", L"light", L"dark"}; /* by THEME_* */
 static const WCHAR *kDetects[] = {L"controls", L"windows", L"elements"}; /* by DETECT_* */
+const int kFps[FPS_COUNT] = {10, 15, 20, 30};
+const int kColours[COLOURS_COUNT] = {256, 128, 64};
 /* the file names: two or more of y M d H m s in a row stand for that part of the time */
 static const WCHAR *kNames[NAME_COUNT] = {L"sniplite_yyyy-MM-dd_HH-mm-ss",   L"sniplite_yyyyMMdd_HHmmss",
                                           L"Screenshot_yyyy-MM-dd_HH-mm-ss", L"Screenshot_yyyyMMdd_HHmmss",
@@ -314,6 +318,8 @@ static const ConfigKey kSettings[] = {
     {L"rec_fps", offsetof(Config, recording.fps), KEY_FPS, 0, NULL},
     CHOICE(recording.quality, "rec_quality", kRecordingQuality),
     {L"rec_kbps", offsetof(Config, recording.kbps), KEY_KBPS, 0, NULL},
+    {L"gif_fps", offsetof(Config, fps), KEY_COUNTDOWN, 0, NULL},
+    {L"gif_colours", offsetof(Config, colours), KEY_COUNTDOWN, 0, NULL},
     CHOICE(theme, "theme", kThemes),
     CHOICE(detect, "detect", kDetects),
     FLAG(also_save),

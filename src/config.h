@@ -73,6 +73,8 @@ typedef struct {
     bool color_hex;                    /* a picked color is copied as #RRGGBB (else R, G, B) */
     bool block_fullscreen;            /* no hotkeys while the window in front fills its screen */
     int rec_format;                   /* 0: MP4 (H.264), 1: WMV (WMV9), 2: GIF */
+    int fps;                          /* index into kFps for the GIF recorder */
+    int colours;                      /* index into kColours for the GIF recorder */
     RecOptions recording;
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */
@@ -108,6 +110,10 @@ int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out);
  * space made one space, no spaces or dots at either end, at most APP_CAP characters. out: APP_CAP characters, not
  * ended with a 0; returns its length, 0 when nothing is left (or app is NULL). */
 int name_app(const WCHAR *app, WCHAR *out);
+
+enum { FPS_COUNT = 4, COLOURS_COUNT = 3 };
+extern const int kFps[FPS_COUNT];
+extern const int kColours[COLOURS_COUNT];
 
 bool hotkey_parse(const WCHAR *s, UINT *mod, UINT *vk); /* "Ctrl+Alt+A", "F1", "none" */
 void hotkey_format(UINT mod, UINT vk, WCHAR *out);      /* out: >= 40 chars; "none" if vk == 0 */

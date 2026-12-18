@@ -38,6 +38,7 @@ X(P_REC_BORDER, "显示录屏边框", "顯示錄影邊框", "Show recording bord
 X(P_FINE_SIZE, "拖动或滚轮调节", "拖曳或滾輪調整", "Drag or scroll to adjust", "ドラッグまたはホイールで調整", "드래그 또는 휠로 조절", "Glisser ou défiler", "Ziehen oder scrollen", "Arrastra o gira la rueda")
 X(P_CONFIG_LOCATION, "如果目录中已有 sniplite.ini，将使用该文件。否则会复制当前配置。", "若資料夾中已有 sniplite.ini，將使用該檔案。否則會複製目前設定。", "Use the folder's existing sniplite.ini, or copy your current settings there.", "フォルダーに sniplite.ini があれば使用し、なければ現在の設定をコピーします。", "폴더에 sniplite.ini가 있으면 해당 파일을 사용하고, 없으면 현재 설정을 복사합니다.", "Si le dossier contient un fichier sniplite.ini, il sera utilisé. Sinon, les paramètres actuels seront copiés.", "Eine vorhandene sniplite.ini wird verwendet. Sonst werden die aktuellen Einstellungen in den Ordner kopiert.", "Si la carpeta contiene un archivo sniplite.ini, se usará ese archivo. Si no, se copiarán los ajustes actuales.")
 X(P_FPS, "帧率", "影格率", "Frame rate", "フレームレート", "프레임 속도", "Fréquence d’images", "Bildrate", "Fotogramas por segundo")
+X(P_PALETTE, "调色板", "調色板", "Palette", "パレット", "팔레트", "Palette", "Palette", "Paleta")
 X(P_QUALITY, "画质", "畫質", "Video quality", "画質", "화질", "Qualité vidéo", "Videoqualität", "Calidad de vídeo")
 X(P_QUALITY_AUTO, "标准（自动码率）", "標準（自動位元率）", "Standard (auto bitrate)", "標準（自動ビットレート）", "표준 (자동 비트 전송률)", "Standard (débit auto)", "Standard (automatische Bitrate)", "Estándar (tasa automática)")
 X(P_QUALITY_SMALL, "节省空间", "節省空間", "Smaller file", "ファイルサイズ優先", "파일 크기 우선", "Fichier compact", "Kleinere Datei", "Archivo pequeño")

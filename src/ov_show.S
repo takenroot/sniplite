@@ -1507,30 +1507,11 @@ FUNC finish
         jmp .Lfi_cancel
 .Lfi_notlong:
         cmp ebx, ACT_RECORD
-        je .Lfi_record
+        je .Lfi_gif
         cmp ebx, ACT_GIF
         jne .Lfi_picture
-.Lfi_record:
-        mov rcx, qword ptr OV(OV_HWND)
-        xor edx, edx
-        API ShowWindow
-        mov ecx, dword ptr OV(OV_SHOT + SHOT_VX)
-        add ecx, dword ptr OV(OV_SEL + RC_L)
-        mov edx, dword ptr OV(OV_SHOT + SHOT_VY)
-        add edx, dword ptr OV(OV_SEL + RC_T)
-        mov r8d, dword ptr OV(OV_SEL + RC_R)
-        sub r8d, dword ptr OV(OV_SEL + RC_L)
-        mov r9d, dword ptr OV(OV_SEL + RC_B)
-        sub r9d, dword ptr OV(OV_SEL + RC_T)
-        cmp ebx, ACT_GIF
-        je .Lfi_rec_gif
-        call record_begin               /* starts the recording helper (main.c) */
-        jmp .Lfi_rec_chk
-.Lfi_rec_gif:
-        call record_begin_gif           /* starts the GIF recording helper (main.c) */
-.Lfi_rec_chk:
-        test al, al
-        jz .Lfi_restore
+.Lfi_gif:
+        call rec_begin                  /* your selection, recorded as a GIF (gif_rec.c) */
         jmp .Lfi_cancel
 .Lfi_picture:
         cmp byte ptr [rip + image_edit_live], 0
