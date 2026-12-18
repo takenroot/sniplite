@@ -55,6 +55,7 @@ static const GUID k_enc_threads = {0xb0c8bf60, 0x16f7, 0x4951, {0xa3, 0x0b, 0x1d
 static const GUID k_rw_hw_transforms = {0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0}};
 static const GUID k_sw_disable_throttle = {0x08b845d8, 0x2b74, 0x4afe, {0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f}};
 
+static const GUID k_mt_max_keyframe_spacing = {0xc16eb52b, 0x73a1, 0x476f, {0x8d, 0x62, 0x83, 0x9d, 0x6a, 0x02, 0x06, 0x52}};
 static const GUID k_mt_video = {0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_fmt_h264 = {0x34363248, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_fmt_wmv3 = {0x33564d57, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
@@ -1121,8 +1122,10 @@ static HRESULT rec_gif_open(Rec *r, const WCHAR *path)
 {
     Config cfg;
     config_load(&cfg);
-    if (!gif_begin(&r->gif, r->out_w, r->out_h, kColours[cfg.colours]))
+    int ci = CLAMPI(cfg.colours, 0, COLOURS_COUNT - 1);
+    if (!gif_begin(&r->gif, r->out_w, r->out_h, kColours[ci]))
         return E_OUTOFMEMORY;
+    gif_set_screen_mode(&r->gif);
     r->gif_file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     return r->gif_file != INVALID_HANDLE_VALUE ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
@@ -1193,6 +1196,20 @@ static HRESULT rec_gif_step(Rec *r, const uint32_t *pixels, double elapsed_ms)
 {
     size_t bytes = (size_t)r->out_w * (size_t)r->out_h * 4;
     if (!r->gif_have_pending) {
+        /* A blank frame during the handoff would lock the global palette to gray. */
+        if (elapsed_ms < 500.0) {
+            uint32_t first = pixels[0] & 0xffffffu;
+            bool uniform = true;
+            for (size_t i = 0; i < (size_t)r->out_w * r->out_h; i += 17) {
+                uint32_t c = pixels[i] & 0xffffffu;
+                int dr = abs((int)(c >> 16 & 255) - (int)(first >> 16 & 255));
+                int dg = abs((int)(c >> 8 & 255) - (int)(first >> 8 & 255));
+                int db = abs((int)(c & 255) - (int)(first & 255));
+                if (dr > 6 || dg > 6 || db > 6) { uniform = false; break; }
+            }
+            if (uniform)
+                return S_OK;
+        }
         memcpy(r->gif_pending, pixels, bytes);
         if (!gif_frame(&r->gif, pixels, r->out_w, 1))
             return E_FAIL;
@@ -1268,7 +1285,8 @@ static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options
     IMFAttributes *attrs = NULL;
     IMFMediaType *vout = NULL, *vin = NULL, *aout = NULL, *ain = NULL;
     if (r->create_attributes && SUCCEEDED(r->create_attributes(&attrs, 2))) {
-        IMFAttributes_SetUINT32(attrs, &k_rw_hw_transforms, 1);
+        /* The OS software H.264 encoder is more consistent across players than vendor MFTs. */
+        IMFAttributes_SetUINT32(attrs, &k_rw_hw_transforms, 0);
         IMFAttributes_SetUINT32(attrs, &k_sw_disable_throttle, 1);
     }
     HRESULT hr = r->create_writer(path, NULL, attrs, &r->writer);
@@ -1290,6 +1308,8 @@ static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options
     IMFMediaType_SetUINT64(vout, &k_mt_par, (1ULL << 32) | 1);
     IMFMediaType_SetUINT32(vout, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
     IMFMediaType_SetUINT32(vout, &k_mt_nominal_range, MFNominalRange_16_235);
+    if (r->format == REC_FORMAT_MP4)
+        IMFMediaType_SetUINT64(vout, &k_mt_max_keyframe_spacing, 20000000ULL); /* 2 s */
     hr = IMFSinkWriter_AddStream(r->writer, vout, &r->vstream);
     if (FAILED(hr))
         goto done;
@@ -1821,8 +1841,10 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         bool cursor_changed = cursor.hCursor != previous_cursor.hCursor ||
                               (cursor.hCursor && (cursor.ptScreenPos.x != previous_cursor.ptScreenPos.x ||
                                                   cursor.ptScreenPos.y != previous_cursor.ptScreenPos.y));
-        bool ripples = p->click_fx && rec_ripple_update(&r, show_cur, now);
-        bool trail = r.trail_fx && rec_trail_update(&r, show_cur, &cursor, now);
+        bool clicks_on = !p->click_fx || InterlockedCompareExchange((volatile LONG *)p->click_fx, 0, 0) != 0;
+        bool trail_on = !p->trail_fx || InterlockedCompareExchange((volatile LONG *)p->trail_fx, 0, 0) != 0;
+        bool ripples = clicks_on && rec_ripple_update(&r, show_cur, now);
+        bool trail = trail_on && rec_trail_update(&r, show_cur, &cursor, now);
         bool check_blank = r.white && r.capture_format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                            !r.hdr_verified && !r.masked &&
                            (r.hdr_gdi || GetTickCount64() - r.blank_checked >= 1000);

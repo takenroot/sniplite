@@ -227,7 +227,7 @@ static void build_palette(Gif *g)
 {
     GifState *s = g->state;
     int wanted = g->ncolours - 1; /* the last entry is for the transparent index */
-    if (s->ncols <= wanted) {
+    if (s->ncols <= wanted && !g->screen_mode) {
         for (int i = 0; i < s->ncols; i++) {
             g->pal[i][0] = s->cols[i].r;
             g->pal[i][1] = s->cols[i].g;
@@ -238,6 +238,38 @@ static void build_palette(Gif *g)
         build_grid(g);
         return;
     }
+    if (s->ncols <= wanted / 4 && g->screen_mode) {
+        int n = s->ncols;
+        for (int i = 0; i < n; i++) {
+            g->pal[i][0] = s->cols[i].r;
+            g->pal[i][1] = s->cols[i].g;
+            g->pal[i][2] = s->cols[i].b;
+        }
+        int cube_levels = g->ncolours >= 256 ? 5 : 4;
+        for (int r = 0; r < cube_levels; r++)
+            for (int gg = 0; gg < cube_levels; gg++)
+                for (int b = 0; b < cube_levels && n < wanted; b++) {
+                    int steps = cube_levels - 1;
+                    g->pal[n][0] = (uint8_t)((r * 255 + steps / 2) / steps);
+                    g->pal[n][1] = (uint8_t)((gg * 255 + steps / 2) / steps);
+                    g->pal[n][2] = (uint8_t)((b * 255 + steps / 2) / steps);
+                    n++;
+                }
+        int gray_left = wanted - n;
+        for (int i = 1; i <= gray_left; i++, n++) {
+            uint8_t v = (uint8_t)((i * 255 + (gray_left + 1) / 2) / (gray_left + 1));
+            g->pal[n][0] = g->pal[n][1] = g->pal[n][2] = v;
+        }
+        g->npal = wanted;
+        g->trans = g->ncolours - 1;
+        build_grid(g);
+        return;
+    }
+    int cube_levels = g->ncolours >= 256 ? 5 : 4;
+    int cube_size = cube_levels * cube_levels * cube_levels;
+    int cut_wanted = g->screen_mode
+        ? (wanted > cube_size + 12 ? wanted - cube_size - 12 : MAXI(1, wanted / 2))
+        : wanted;
     /* median cut: the box with the longest side is split in two, until there
      * are as many boxes as the palette has room for */
     Box *boxes = mem_alloc((size_t)(wanted + 2) * sizeof(Box));
@@ -264,7 +296,7 @@ static void build_palette(Gif *g)
     for (int i = 0; i < s->ncols; i++)
         total += s->cols[i].n;
     boxes[0].count = total;
-    while (nb < wanted) {
+    while (nb < cut_wanted) {
         /* the box with the longest side */
         int best = -1, bestr = 0, axis = 0;
         for (int i = 0; i < nb; i++) {
@@ -332,7 +364,8 @@ static void build_palette(Gif *g)
     }
     /* the palette: the average of the colours of every box */
     int n = 0;
-    for (int i = 0; i < nb && n < wanted; i++) {
+    int limit = g->screen_mode ? MAXI(1, cut_wanted) : wanted;
+    for (int i = 0; i < nb && n < limit; i++) {
         uint64_t r = 0, gg = 0, b = 0, c = 0;
         for (int j = boxes[i].lo; j < boxes[i].hi; j++) {
             r += (uint64_t)s->cols[j].r * s->cols[j].n;
@@ -346,6 +379,23 @@ static void build_palette(Gif *g)
         g->pal[n][1] = (uint8_t)(gg / c);
         g->pal[n][2] = (uint8_t)(b / c);
         n++;
+    }
+    if (g->screen_mode) {
+        for (int r = 0; r < cube_levels && n < wanted; r++)
+            for (int gg = 0; gg < cube_levels && n < wanted; gg++)
+                for (int b = 0; b < cube_levels && n < wanted; b++) {
+                    int steps = cube_levels - 1;
+                    g->pal[n][0] = (uint8_t)((r * 255 + steps / 2) / steps);
+                    g->pal[n][1] = (uint8_t)((gg * 255 + steps / 2) / steps);
+                    g->pal[n][2] = (uint8_t)((b * 255 + steps / 2) / steps);
+                    n++;
+                }
+        int gray_left = wanted - n;
+        for (int i = 1; i <= gray_left; i++, n++) {
+            uint8_t v = (uint8_t)((i * 255 + (gray_left + 1) / 2) / (gray_left + 1));
+            g->pal[n][0] = g->pal[n][1] = g->pal[n][2] = v;
+        }
+        n = wanted;
     }
     g->npal = n;
     g->trans = g->ncolours - 1;
@@ -384,14 +434,37 @@ static void build_grid(Gif *g)
 }
 
 /* The index of a pixel's colour. */
-static int index_of(Gif *g, uint32_t c)
+static int index_of(Gif *g, uint32_t c, int x, int y)
 {
     GifState *s = g->state;
     int r = (int)(c >> 16 & 255) >> 3, gg = (int)(c >> 8 & 255) >> 3, b = (int)(c & 255) >> 3;
-    return s->grid[(r * GRID + gg) * GRID + b];
+    int first = s->grid[(r * GRID + gg) * GRID + b];
+    if (!g->screen_mode)
+        return first;
+    static const uint8_t threshold[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    int red = (int)(c >> 16 & 255), green = (int)(c >> 8 & 255), blue = (int)(c & 255);
+    int dr = red - g->pal[first][0], dg = green - g->pal[first][1], db = blue - g->pal[first][2];
+    if (!dr && !dg && !db)
+        return first;
+    uint32_t c2 = ((uint32_t)CLAMPI(red + dr, 0, 255) << 16) |
+                  ((uint32_t)CLAMPI(green + dg, 0, 255) << 8) | (uint32_t)CLAMPI(blue + db, 0, 255);
+    int other = s->grid[(((c2 >> 16 & 255) >> 3) * GRID + ((c2 >> 8 & 255) >> 3)) * GRID + ((c2 & 255) >> 3)];
+    if (other == first)
+        return first;
+    int vr = g->pal[other][0] - g->pal[first][0];
+    int vg = g->pal[other][1] - g->pal[first][1];
+    int vb = g->pal[other][2] - g->pal[first][2];
+    int proj = dr * vr + dg * vg + db * vb, len = vr * vr + vg * vg + vb * vb;
+    int phase = threshold[(y & 3) * 4 + (x & 3)];
+    return proj * 32 > (phase * 2 + 1) * len ? other : first;
 }
 
 /* ---- the frames ---- */
+
+void gif_set_screen_mode(Gif *g)
+{
+    g->screen_mode = true;
+}
 
 bool gif_begin(Gif *g, int w, int h, int ncolours)
 {
@@ -470,7 +543,7 @@ bool gif_frame(Gif *g, const uint32_t *px, int stride, int delay_cs)
         for (int y = 0; y < h; y++) {
             const uint32_t *row = px + (size_t)y * stride;
             for (int x = 0; x < w; x++)
-                g->idx[(size_t)y * w + x] = (uint8_t)index_of(g, row[x] & 0xFFFFFF);
+                g->idx[(size_t)y * w + x] = (uint8_t)index_of(g, row[x] & 0xFFFFFF, x, y);
         }
         memcpy(g->prev, g->idx, (size_t)w * h);
         return gif_write_frame(g, g->idx, w, h, 0, 0, delay_cs, -1);
@@ -479,7 +552,7 @@ bool gif_frame(Gif *g, const uint32_t *px, int stride, int delay_cs)
     for (int y = 0; y < h; y++) {
         const uint32_t *row = px + (size_t)y * stride;
         for (int x = 0; x < w; x++)
-            g->idx[(size_t)y * w + x] = (uint8_t)index_of(g, row[x] & 0xFFFFFF);
+            g->idx[(size_t)y * w + x] = (uint8_t)index_of(g, row[x] & 0xFFFFFF, x, y);
     }
     /* the rectangle that changed: the smallest one that holds every pixel
      * whose index is different */

@@ -36,9 +36,9 @@ enum { ST_READY = 0, ST_COUNTDOWN, ST_RECORDING, ST_SAVING };
 enum {
     RB_NONE = 0,
     /* Ready bar items */
-    RB_FMT, RB_FPS, RB_AUDIO, RB_CURSOR, RB_CLICKFX, RB_COUNTDOWN, RB_START, RB_CANCEL,
+    RB_FMT, RB_FPS, RB_AUDIO, RB_MOUSE, RB_CURSOR, RB_CLICKFX, RB_COUNTDOWN, RB_START, RB_CANCEL,
     /* Live bar items */
-    RB_L_CURSOR, RB_L_MUTE, RB_L_PAUSE, RB_L_DISCARD, RB_L_STOP,
+    RB_L_MOUSE, RB_L_CURSOR, RB_L_MUTE, RB_L_PAUSE, RB_L_DISCARD, RB_L_STOP,
 };
 
 typedef struct {
@@ -66,8 +66,8 @@ static struct {
     RecOptions base_opts;
     int countdown, saved_cd;
     int audio;
-    bool click_fx;
-    bool trail_fx;
+    volatile LONG click_fx;
+    volatile LONG trail_fx;
     bool show_border;
     volatile LONG opt_cursor;
     volatile LONG opt_mute;
@@ -193,6 +193,142 @@ static bool name_taken(const WCHAR *path, DWORD error)
            (error == ERROR_ACCESS_DENIED && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
 }
 
+
+/* ---- MP4 faststart: move moov ahead of mdat so players open without scanning ---- */
+
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint64_t be64(const uint8_t *p)
+{
+    return ((uint64_t)be32(p) << 32) | be32(p + 4);
+}
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static void put_be64(uint8_t *p, uint64_t v)
+{
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)v);
+}
+
+static void mp4_patch_offsets(uint8_t *box, size_t len, int64_t delta)
+{
+    if (len < 8)
+        return;
+    uint32_t size = be32(box);
+    size_t hdr = 8;
+    if (size == 1 && len >= 16) {
+        uint64_t large = be64(box + 8);
+        if (large > len)
+            return;
+        size = (uint32_t)large;
+        hdr = 16;
+    }
+    if (size < hdr || size > len)
+        return;
+    const uint8_t *type = box + 4;
+    if (!memcmp(type, "stco", 4) && hdr + 8 <= size) {
+        uint32_t count = be32(box + hdr + 4);
+        size_t pos = hdr + 8;
+        for (uint32_t i = 0; i < count && pos + 4 <= size; i++, pos += 4)
+            put_be32(box + pos, be32(box + pos) + (uint32_t)delta);
+    } else if (!memcmp(type, "co64", 4) && hdr + 8 <= size) {
+        uint32_t count = be32(box + hdr + 4);
+        size_t pos = hdr + 8;
+        for (uint32_t i = 0; i < count && pos + 8 <= size; i++, pos += 8)
+            put_be64(box + pos, be64(box + pos) + (uint64_t)delta);
+    } else if (!memcmp(type, "moov", 4) || !memcmp(type, "trak", 4) ||
+               !memcmp(type, "mdia", 4) || !memcmp(type, "minf", 4) ||
+               !memcmp(type, "stbl", 4) || !memcmp(type, "edts", 4)) {
+        for (size_t pos = hdr; pos + 8 <= size;) {
+            uint32_t child = be32(box + pos);
+            if (child < 8 || pos + child > size)
+                break;
+            mp4_patch_offsets(box + pos, child, delta);
+            pos += child;
+        }
+    }
+}
+
+static void mp4_faststart(const WCHAR *path)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart < 32 || fsz.QuadPart > (64LL << 30)) {
+        CloseHandle(f);
+        return;
+    }
+    size_t total = (size_t)fsz.QuadPart;
+    uint8_t *data = mem_alloc(total);
+    DWORD got = 0;
+    bool ok = data && ReadFile(f, data, (DWORD)total, &got, NULL) && got == total;
+    CloseHandle(f);
+    if (!ok) {
+        mem_free(data);
+        return;
+    }
+    size_t moov_pos = 0, moov_len = 0, mdat_pos = 0;
+    for (size_t pos = 0; pos + 8 <= total;) {
+        uint32_t sz = be32(data + pos);
+        size_t hdr = 8;
+        if (sz == 1 && pos + 16 <= total) {
+            uint64_t big = be64(data + pos + 8);
+            if (big > total - pos)
+                break;
+            sz = (uint32_t)big;
+            hdr = 16;
+        } else if (sz == 0) {
+            sz = (uint32_t)(total - pos);
+        }
+        if (sz < hdr || pos + sz > total)
+            break;
+        if (!memcmp(data + pos + 4, "moov", 4)) {
+            moov_pos = pos;
+            moov_len = sz;
+        } else if (!memcmp(data + pos + 4, "mdat", 4) && !mdat_pos) {
+            mdat_pos = pos;
+        }
+        pos += sz;
+    }
+    if (!moov_pos || !mdat_pos || moov_pos < mdat_pos) {
+        mem_free(data);
+        return;
+    }
+    mp4_patch_offsets(data + moov_pos, moov_len, (int64_t)moov_len);
+
+    WCHAR tmp[MAX_PATH * 2];
+    if (lstrlenW(path) + 16 >= COUNTOF(tmp)) {
+        mem_free(data);
+        return;
+    }
+    wsprintfW(tmp, L"%s.fast.tmp", path);
+    HANDLE out = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (out == INVALID_HANDLE_VALUE) {
+        mem_free(data);
+        return;
+    }
+    DWORD wr = 0;
+    /* [head before mdat][moov][mdat .. before moov][tail after moov] */
+    ok = WriteFile(out, data, (DWORD)mdat_pos, &wr, NULL) &&
+         WriteFile(out, data + moov_pos, (DWORD)moov_len, &wr, NULL) &&
+         WriteFile(out, data + mdat_pos, (DWORD)(moov_pos - mdat_pos), &wr, NULL) &&
+         WriteFile(out, data + moov_pos + moov_len, (DWORD)(total - moov_pos - moov_len), &wr, NULL);
+    CloseHandle(out);
+    if (ok)
+        MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    else
+        DeleteFileW(tmp);
+    mem_free(data);
+}
+
 static bool rec_publish(const WCHAR *target, const WCHAR *temporary, RecOutput *output)
 {
     const WCHAR *saved = target;
@@ -220,6 +356,8 @@ static bool rec_publish(const WCHAR *target, const WCHAR *temporary, RecOutput *
             return false;
         saved = temporary;
     }
+    if (path_ext_eq(saved, L".mp4"))
+        mp4_faststart(saved);
     if (output)
         lstrcpynW(output->path, saved, COUNTOF(output->path));
     return true;
@@ -511,6 +649,8 @@ static const WCHAR *bar_btn_tip(int id)
     case RB_CURSOR:
     case RB_L_CURSOR:  return T(REC_CURSOR);
     case RB_CLICKFX:   return T(REC_CLICK_FX);
+    case RB_MOUSE:
+    case RB_L_MOUSE:   return T(P_REC_TRAIL);
     case RB_COUNTDOWN: return T(REC_COUNTDOWN);
     case RB_START:     return T(REC_START);
     case RB_CANCEL:    return T(REC_CANCEL);
@@ -585,15 +725,17 @@ static void rec_bar_layout(void)
             add_btn(RB_AUDIO, x, by, px(72), bs); x += px(72);
         }
         add_sep(&x);
+        add_btn(RB_MOUSE, x, by, px(44), bs); x += px(44);
         add_btn(RB_COUNTDOWN, x, by, px(34), bs); x += px(34);
         add_sep(&x);
         add_btn(RB_START, x, by, bs, bs); x += bs;
         add_btn(RB_CANCEL, x, by, bs, bs); x += bs;
         x += pad;
     } else {
-        /* Compact live panel: [dot time fmt size] | [pause/resume] [done] */
-        x += px(188);
+        /* Compact live panel: [dot time fmt size] | [mouse] [pause/resume] [done] */
+        x += px(168);
         add_sep(&x);
+        add_btn(RB_L_MOUSE, x, by, bs, bs); x += bs;
         add_btn(RB_L_PAUSE, x, by, bs, bs); x += bs;
         add_btn(RB_L_STOP, x, by, bs, bs); x += bs;
         x += pad;
@@ -672,7 +814,8 @@ static void rec_bar_paint(HWND h)
             RECT b = R.btns[i].rc;
             bool disabled = (id == RB_AUDIO && R.format != REC_FORMAT_MP4);
             bool active = (id == RB_AUDIO && R.format == REC_FORMAT_MP4 && R.audio != REC_AUD_OFF) ||
-                          (id == RB_COUNTDOWN && R.countdown > 0);
+                          (id == RB_COUNTDOWN && R.countdown > 0) ||
+                          (id == RB_MOUSE && (R.opt_cursor || R.click_fx || R.trail_fx));
             if (active)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[P_ON]);
             else if (!disabled && R.hover == id)
@@ -694,6 +837,8 @@ static void rec_bar_paint(HWND h)
                 d_icon(&s, ic, (float)(b.left + px(4)), (float)(b.top + b.bottom) * 0.5f - aisz * 0.5f, aisz, fg);
                 RECT tr = {b.left + px(21), b.top, b.right - px(2), b.bottom};
                 draw_label_in(R.bar_img.dc, R.font_ui, tr, rec_audio_label(R.audio), fg, DT_LEFT);
+            } else if (id == RB_MOUSE) {
+                draw_label_in(R.bar_img.dc, R.font_ui, b, L"鼠标", fg, DT_CENTER);
             } else if (id == RB_COUNTDOWN) {
                 WCHAR t[12];
                 wsprintfW(t, L"%ds", CLAMPI(R.countdown, 0, 9));
@@ -713,7 +858,7 @@ static void rec_bar_paint(HWND h)
         d_disc(&s, (float)(pad + px(11)), cy, (float)px(4), dot_col, 255);
 
         int text_x = pad + px(22);
-        int text_r = pad + px(6) + px(188);
+        int text_r = pad + px(6) + px(168);
         if (R.state == ST_SAVING || R.paused) {
             WCHAR tm[48];
             rec_time_str(tm, COUNTOF(tm), true);
@@ -739,12 +884,13 @@ static void rec_bar_paint(HWND h)
             int id = R.btns[i].id;
             RECT b = R.btns[i].rc;
             bool disabled = R.state == ST_SAVING;
-            bool active = id == RB_L_PAUSE && R.paused;
+            bool active = (id == RB_L_PAUSE && R.paused) ||
+                          (id == RB_L_MOUSE && (R.opt_cursor || R.click_fx || R.trail_fx));
             if (!disabled && active)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[P_ON]);
             else if (!disabled && R.hover == id)
                 d_fill(&s, rect_inflate(b, -px(2)), ui_pal[R.down == id ? P_DOWN : P_HOVER]);
-            int ic = id == RB_L_PAUSE ? (R.paused ? IC_PLAY : IC_PAUSE) : IC_OK;
+            int ic = id == RB_L_MOUSE ? IC_CURSOR : id == RB_L_PAUSE ? (R.paused ? IC_PLAY : IC_PAUSE) : IC_OK;
             uint32_t fg;
             if (disabled)
                 fg = ui_pal[P_ICON_OFF];
@@ -780,8 +926,8 @@ static DWORD WINAPI rec_worker(void *arg)
     p.options = R.base_opts;
     p.options.fps = active_fps();
     p.audio = R.format == REC_FORMAT_MP4 ? R.audio : REC_AUD_OFF;
-    p.click_fx = R.click_fx;
-    p.trail_fx = R.trail_fx;
+    p.click_fx = &R.click_fx;
+    p.trail_fx = &R.trail_fx;
     p.cursor = &R.opt_cursor;
     p.mute = &R.opt_mute;
 
@@ -996,6 +1142,32 @@ static void rec_handle_click(int id)
         if (R.opt_cursor)
             R.click_fx = !R.click_fx;
         break;
+    case RB_MOUSE:
+    case RB_L_MOUSE: {
+        enum { MM_CURSOR = 1, MM_CLICK, MM_TRAIL };
+        HMENU m = CreatePopupMenu();
+        if (!m)
+            return;
+        AppendMenuW(m, MF_STRING | (R.opt_cursor ? MF_CHECKED : 0), MM_CURSOR, T(REC_CURSOR));
+        AppendMenuW(m, MF_STRING | (R.click_fx ? MF_CHECKED : 0), MM_CLICK, T(REC_CLICK_FX));
+        AppendMenuW(m, MF_STRING | (R.trail_fx ? MF_CHECKED : 0), MM_TRAIL, T(P_REC_TRAIL));
+        RECT br = bar_btn_rc(id), wr;
+        GetWindowRect(R.bar, &wr);
+        tip_hide();
+        SetForegroundWindow(R.bar);
+        UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                    wr.left + br.left, wr.top + br.bottom, R.bar, NULL);
+        PostMessageW(R.bar, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        if (cmd == MM_CURSOR)
+            InterlockedExchange(&R.opt_cursor, R.opt_cursor ? 0 : 1);
+        else if (cmd == MM_CLICK)
+            InterlockedExchange(&R.click_fx, R.click_fx ? 0 : 1);
+        else if (cmd == MM_TRAIL)
+            InterlockedExchange(&R.trail_fx, R.trail_fx ? 0 : 1);
+        InvalidateRect(R.bar, NULL, FALSE);
+        return;
+    }
     case RB_COUNTDOWN:
         R.countdown = R.countdown > 0 ? 0 : (R.saved_cd > 0 ? R.saved_cd : 3);
         break;
@@ -1266,8 +1438,8 @@ int rec_main(int argc, WCHAR **argv)
     R.countdown = cfg.rec_countdown;
     R.saved_cd = cfg.rec_countdown > 0 ? cfg.rec_countdown : 3;
     R.audio = cfg.rec_audio;
-    R.click_fx = cfg.rec_click_fx;
-    R.trail_fx = cfg.rec_trail;
+    R.click_fx = cfg.rec_click_fx ? 1 : 0;
+    R.trail_fx = cfg.rec_trail ? 1 : 0;
     R.opt_cursor = cfg.rec_cursor ? 1 : 0;
     R.opt_mute = 0;
 
@@ -1415,8 +1587,9 @@ int rec_test_main(int argc, WCHAR **argv)
     p.region = rec_format_region(rc, p.format);
     p.options = cfg.recording;
     p.audio = REC_AUD_OFF;
-    p.click_fx = false;
-    p.trail_fx = cfg.rec_trail;
+    volatile LONG no_click = 0, trail_on = cfg.rec_trail ? 1 : 0;
+    p.click_fx = &no_click;
+    p.trail_fx = &trail_on;
     p.cursor = &cursor;
     p.mute = &mute;
 
@@ -1427,6 +1600,8 @@ int rec_test_main(int argc, WCHAR **argv)
         hr = close_hr;
     if (FAILED(hr))
         DeleteFileW(p.path);
+    else if (path_ext_eq(p.path, L".mp4"))
+        mp4_faststart(p.path);
     rec_log(SUCCEEDED(hr) ? L"done" : L"run", hr);
     return SUCCEEDED(hr) ? 0 : 1;
 }

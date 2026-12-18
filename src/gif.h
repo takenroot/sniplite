@@ -14,6 +14,7 @@ typedef struct {
     int trans;       /* the palette entry that means "unchanged", -1 for none */
     int ncolours;    /* how many colours the palette may hold: 256, 128 or 64 */
     int started;     /* the header and the palette have been written */
+    bool screen_mode; /* reserve palette room for later colours + ordered dithering */
     uint8_t *prev;   /* the indices of the frame before, one byte per pixel */
     uint8_t *idx;    /* the indices of the frame being made, one byte per pixel */
     GifState *state;
@@ -22,6 +23,8 @@ typedef struct {
 /* Start a GIF of a region: its size and how many colours the palette may hold.
  * Nothing is written until the first frame. False when there is no memory. */
 bool gif_begin(Gif *g, int w, int h, int ncolours);
+/* Enable screen-recording palette fallback and 4x4 ordered dithering. */
+void gif_set_screen_mode(Gif *g);
 /* Write one frame of indices: its size, where it sits in the picture, how long
  * it is shown (in hundredths of a second), and the palette entry that means
  * "unchanged" (-1 when the frame has none). The bytes are in g->buf. */

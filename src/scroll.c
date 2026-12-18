@@ -39,6 +39,7 @@
 
 #define LONG_CLASS L"sniplite.long"
 #define STRIPS 8
+#define GRAY_COLS 32
 #define MAX_ROWS 32000        /* of the long picture */
 #define MAX_PIXELS 40000000   /* and of its size: 160 MB */
 #define TICK_MS 30
@@ -80,6 +81,8 @@ static struct {
     int pos;          /* the canvas row at the top of the last frame that fitted */
     uint32_t *chash;  /* STRIPS hashes per canvas row */
     uint32_t *fhash, *phash; /* per row of this frame, of the one before */
+    uint8_t *gray_cur, *gray_prev; /* GRAY_COLS luminance samples per row */
+    bool moved_since_step;
     int x0, sw;       /* the strips: first column, width */
     Slot *table;
     int tsize;
@@ -237,6 +240,58 @@ static bool place(int *at)
     /* Blank margins and fixed chrome match at the old position even after a
      * large jump. Only treat the frame as unmoved when nearly all rows agree. */
     return all && same * 8 >= all * 7;
+}
+
+static inline uint8_t lum_of(uint32_t c)
+{
+    return (uint8_t)(((c >> 16 & 255) * 77 + (c >> 8 & 255) * 150 + (c & 255) * 29) >> 8);
+}
+
+static void gray_frame(uint8_t *out)
+{
+    int span = STRIPS * L.sw;
+    for (int y = 0; y < L.h; y++) {
+        const uint32_t *row = L.shot.px + (size_t)y * L.w + L.x0;
+        for (int c = 0; c < GRAY_COLS; c++)
+            out[(size_t)y * GRAY_COLS + c] = lum_of(row[(int)((int64_t)c * span / GRAY_COLS)]);
+    }
+}
+
+/* When rare-row voting is inconclusive (narrow text, wide margins, or a tiny
+ * smooth-scroll step), match the overlap directly by luminance SAD. */
+static bool sad_place(int *at)
+{
+    if (!L.gray_cur || !L.gray_prev)
+        return false;
+    int h = L.h, max_d = h / 4;
+    long best = -1, second = -1, zero = -1;
+    int best_d = 0;
+    for (int d = -max_d; d <= max_d; d++) {
+        int y0 = MAXI(0, -d), y1 = MINI(h, h - d);
+        if (y1 - y0 < h / 4)
+            continue;
+        long sad = 0;
+        for (int y = y0; y < y1; y++) {
+            const uint8_t *a = L.gray_cur + (size_t)(y + d) * GRAY_COLS;
+            const uint8_t *b = L.gray_prev + (size_t)y * GRAY_COLS;
+            for (int c = 0; c < GRAY_COLS; c++)
+                sad += abs((int)a[c] - (int)b[c]);
+        }
+        if (d == 0)
+            zero = sad;
+        if (best < 0 || sad < best) {
+            second = best;
+            best = sad;
+            best_d = d;
+        } else if (sad > best && (second < 0 || sad < second)) {
+            second = sad;
+        }
+    }
+    if (best_d != 0 && zero > 0 && best * 2 + 12 < zero && second > 0 && best * 5 <= second * 3) {
+        *at = L.pos + best_d;
+        return true;
+    }
+    return false;
 }
 
 /* Preview rows are anchored to the original document coordinates, so prepending
@@ -570,7 +625,16 @@ static bool stitch_frame(void)
         return false;
     } else {
         int at, old_pos = L.pos, origin = L.first_row;
-        L.lost = !place(&at);
+        L.moved_since_step = true;
+        bool found = place(&at);
+        if (!found || (at == old_pos && memcmp(L.fhash, L.phash, (size_t)L.h * STRIPS * 4) != 0)) {
+            int sat = old_pos;
+            if (sad_place(&sat)) {
+                at = sat;
+                found = true;
+            }
+        }
+        L.lost = !found;
         if (!L.lost && at != old_pos) {
             if (L.auto_on && at < old_pos)
                 auto_stop(false, true);
@@ -586,6 +650,12 @@ static bool stitch_frame(void)
     uint32_t *old = L.phash;
     L.phash = L.fhash;
     L.fhash = old;
+    if (L.gray_cur && L.gray_prev) {
+        gray_frame(L.gray_cur);
+        uint8_t *g = L.gray_prev;
+        L.gray_prev = L.gray_cur;
+        L.gray_cur = g;
+    }
     return true;
 }
 
@@ -599,12 +669,15 @@ static void stitch_free(void)
     img_destroy(&L.shot);
     mem_free(L.fhash);
     mem_free(L.phash);
+    mem_free(L.gray_cur);
+    mem_free(L.gray_prev);
     mem_free(L.table);
     mem_free(L.vote);
     L.canvas = NULL;
     L.chash = L.fhash = L.phash = NULL;
     L.table = NULL;
     L.vote = NULL;
+    L.gray_cur = L.gray_prev = NULL;
 }
 
 /* a region w by h: everything the stitching needs, the canvas empty */
@@ -629,9 +702,11 @@ static bool stitch_start(int w, int h)
     L.chash = L.hash_reserve ? L.hash_reserve + headroom * STRIPS : NULL;
     L.fhash = mem_alloc((size_t)h * STRIPS * sizeof(uint32_t));
     L.phash = mem_alloc((size_t)h * STRIPS * sizeof(uint32_t));
+    L.gray_cur = mem_alloc((size_t)h * GRAY_COLS);
+    L.gray_prev = mem_alloc((size_t)h * GRAY_COLS);
     L.table = mem_alloc((size_t)L.tsize * sizeof(Slot));
     L.vote = mem_alloc((size_t)(2 * h + 1) * sizeof(int));
-    return L.canvas && L.chash && L.fhash && L.phash && L.table && L.vote && img_create(&L.shot, w, h);
+    return L.canvas && L.chash && L.fhash && L.phash && L.gray_cur && L.gray_prev && L.table && L.vote && img_create(&L.shot, w, h);
 }
 
 static void long_end(bool opening_editor);
@@ -678,6 +753,17 @@ static void tick(void)
         InvalidateRect(L.view, NULL, FALSE);
     if (rows != L.rows || was_lost != L.lost)
         InvalidateRect(L.bar, NULL, FALSE);
+    WCHAR dbg[MAX_PATH];
+    DWORD dn = GetEnvironmentVariableW(L"SNIPLITE_LONG_DEBUG", dbg, COUNTOF(dbg));
+    if (dn && dn < COUNTOF(dbg)) {
+        HANDLE f = CreateFileW(dbg, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char line[160];
+            int n = wsprintfA(line, "rows=%d pos=%d lost=%d moved=%d auto=%d\r\n",
+                              L.rows, L.pos, L.lost, L.moved_since_step, L.auto_on);
+            DWORD wr; WriteFile(f, line, n, &wr, NULL); CloseHandle(f);
+        }
+    }
 }
 
 static int bar_hit(LPARAM lp)
@@ -796,17 +882,26 @@ static void auto_step(void)
     }
     if (L.auto_sent) {
         if (L.rows == L.auto_rows) {
-            /* Three steps without a new row: the end of the page when the steps had moved it before,
-             * else the wheel does not move this page and it is scrolled by hand. */
-            if (++L.auto_miss >= 3) {
-                auto_stop(L.auto_moved, !L.auto_moved);
-                return;
+            /* Only a motionless screen means the bottom of the page; a moving
+             * screen whose rows did not grow is a stitch miss, not the end. */
+            if (!L.moved_since_step) {
+                if (++L.auto_miss >= 3) {
+                    auto_stop(L.auto_moved, !L.auto_moved);
+                    return;
+                }
+            } else {
+                L.auto_miss = 0;
+                if (L.lost) {
+                    auto_stop(false, false);
+                    return;
+                }
             }
         } else {
             L.auto_miss = 0;
             L.auto_moved = true;
         }
     }
+    L.moved_since_step = false;
     L.auto_rows = L.rows;
     if (!auto_wheel()) {
         auto_stop(false, true);

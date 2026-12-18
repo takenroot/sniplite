@@ -36,9 +36,9 @@ typedef struct {
     int format;            /* REC_FORMAT_MP4 / WMV / GIF */
     RecOptions options;    /* fps, quality, kbps */
     int audio;             /* REC_AUD_* (effective for MP4) */
-    bool click_fx;
-    bool trail_fx;      /* fading cursor motion trail */
-    volatile LONG *cursor; /* live toggle */
+    volatile LONG *click_fx; /* live toggle */
+    volatile LONG *trail_fx; /* live toggle: fading cursor motion trail */
+    volatile LONG *cursor;   /* live toggle */
     volatile LONG *mute;   /* live toggle */
 } RecParams;
 
