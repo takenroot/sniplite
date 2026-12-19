@@ -1022,6 +1022,7 @@ bool long_begin(void)
     const RECT *sel = (const RECT *)(O + OV_SEL);
     RECT rc = {sh->vx + sel->left, sh->vy + sel->top, sh->vx + sel->right, sh->vy + sel->bottom};
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int rw = w, rh = h; /* controls keep physical pixels when the canvas is logical */
     if (w < 32 || h < 32)
         return false;
     MONITORINFO mi = {sizeof mi};
@@ -1060,9 +1061,9 @@ bool long_begin(void)
     int t = MAXI(px(2), 2), gap = t + px(6);
 
     /* the frame: a ring just outside the region */
-    L.frame = make(WS_EX_LAYERED | WS_EX_TRANSPARENT, rc.left - t, rc.top - t, w + 2 * t, h + 2 * t);
+    L.frame = make(WS_EX_LAYERED | WS_EX_TRANSPARENT, rc.left - t, rc.top - t, rw + 2 * t, rh + 2 * t);
     if (L.frame) {
-        HRGN ring = CreateRectRgn(0, 0, w + 2 * t, h + 2 * t), hole = CreateRectRgn(t, t, t + w, t + h);
+        HRGN ring = CreateRectRgn(0, 0, rw + 2 * t, rh + 2 * t), hole = CreateRectRgn(t, t, t + rw, t + rh);
         if (!ring || !hole || CombineRgn(ring, ring, hole, RGN_DIFF) == ERROR ||
             !SetWindowRgn(L.frame, ring, FALSE)) {
             DeleteObject(ring);
@@ -1072,18 +1073,18 @@ bool long_begin(void)
         DeleteObject(hole);
     }
     /* the strip with the long picture: right of the region, else left of it, else none */
-    int tw = CLAMPI(w / 5, px(90), px(180)), vx = rc.right + gap;
+    int tw = CLAMPI(rw / 5, px(90), px(180)), vx = rc.right + gap;
     if (vx + tw > mon->right)
         vx = rc.left - gap - tw;
-    if (vx >= mon->left && tw < w) {
+    if (vx >= mon->left && tw < rw) {
         L.tw = tw;
-        L.tcap = MINI(h, (int)((int64_t)L.max_rows * tw / w) + 1);
+        L.tcap = MINI(rh, (int)((int64_t)L.max_rows * tw / w) + 1);
         L.thumb_tags = mem_alloc((size_t)L.tcap * sizeof(int));
         if (L.thumb_tags)
             for (int i = 0; i < L.tcap; ++i)
                 L.thumb_tags[i] = INT_MIN;
         L.thumb = mem_alloc((size_t)L.tcap * tw * 4);
-        L.view = L.thumb && L.thumb_tags ? make(WS_EX_LAYERED | WS_EX_TRANSPARENT, vx, rc.top, tw, h) : NULL;
+        L.view = L.thumb && L.thumb_tags ? make(WS_EX_LAYERED | WS_EX_TRANSPARENT, vx, rc.top, tw, rh) : NULL;
         if (!L.view)
             L.tw = 0;
     }
