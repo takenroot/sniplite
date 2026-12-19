@@ -2,8 +2,7 @@
  *
  * The capture window is gone; a thin frame marks the region, a small bar below it
  * has the buttons, and a strip beside it shows what has been put together so far.
- * The user can scroll the page with the wheel or keyboard. Automatic scrolling
- * uses the wheel while the captured window still has the focus.
+ * The user can scroll the page with the wheel or keyboard.
  *
  * Several times a second the region is read from the screen. A frame that differs
  * from the one before is placed on the canvas (the long picture so far) by its rows:
@@ -95,6 +94,8 @@ static struct {
     Binding save;
     HWND target;      /* the window under the region's center: occlusion reference */
     DWORD target_pid;
+    bool unaware;     /* capture the target's unscaled window DC, not its DWM-scaled screen pixels */
+    int source_x, source_y; /* the selection in that window DC's logical pixels */
     bool moving;      /* frames kept changing: the page is matched once it settles */
 } L;
 static unsigned begun; /* long screenshots so far: one that waited for a dialog can tell whether it is still the one */
@@ -138,7 +139,7 @@ static inline Slot *slot_of(uint32_t key)
     return &L.table[i];
 }
 
-static int dbg_most, dbg_next; static char dbg_path;
+static int dbg_most, dbg_next, dbg_at; static char dbg_path;
 /* Where on the canvas this frame's top row is; false when it cannot be told.
  * Rows identical to ref (the previous frame, or the canvas at the current
  * position past a smooth-scroll animation) did not move and cast no votes;
@@ -191,6 +192,7 @@ static bool place(int *at, const uint32_t *ref, int ref_rows)
     dbg_most = most; dbg_next = next; dbg_path = 'v';
     if (clear) {
         *at = base + best;
+        dbg_at = *at;
         return true;
     }
     /* What changed is on the canvas nowhere near (something on the page changed where it
@@ -204,6 +206,7 @@ static bool place(int *at, const uint32_t *ref, int ref_rows)
         all += STRIPS;
     }
     *at = L.pos;
+    dbg_at = *at;
     if (all && same * 4 >= all) {
         dbg_path = 'u';
         return true;
@@ -253,9 +256,42 @@ static bool grow_rows(int count, bool above)
     return true;
 }
 
+static bool unaware_region(int *w, int *h)
+{
+    HDC dc = GetDC(L.target);
+    if (!dc)
+        return false;
+    RECT clip;
+    POINT origin = {0, 0};
+    /* The DC clip is logical; the client origin and selection are physical. */
+    bool ok = GetClipBox(dc, &clip) && ClientToScreen(L.target, &origin);
+    if (ok) {
+        int dpi = (int)lroundf(L.s * 96.f);
+        int left = MulDiv(L.rc.left - origin.x, 96, dpi);
+        int top = MulDiv(L.rc.top - origin.y, 96, dpi);
+        int right = MulDiv(L.rc.right - origin.x, 96, dpi);
+        int bottom = MulDiv(L.rc.bottom - origin.y, 96, dpi);
+        ok = left >= clip.left && top >= clip.top && right <= clip.right && bottom <= clip.bottom &&
+             right - left >= 32 && bottom - top >= 32;
+        if (ok) {
+            L.source_x = left, L.source_y = top;
+            *w = right - left, *h = bottom - top;
+        }
+    }
+    ReleaseDC(L.target, dc);
+    return ok;
+}
+
 static bool grab(void)
 {
-    return shot_grab_live(&L.shot, L.rc.left, L.rc.top, SRCCOPY | CAPTUREBLT);
+    if (!L.unaware)
+        return shot_grab_live(&L.shot, L.rc.left, L.rc.top, SRCCOPY | CAPTUREBLT);
+    HDC dc = GetDC(L.target);
+    if (!dc)
+        return false;
+    bool ok = BitBlt(L.shot.dc, 0, 0, L.w, L.h, dc, L.source_x, L.source_y, SRCCOPY);
+    ReleaseDC(L.target, dc);
+    return ok;
 }
 
 /* The region must still show the window being captured: a foreign window over
@@ -678,7 +714,8 @@ static void tick(void)
         HANDLE f = CreateFileW(dbg, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             char line[160];
-            int n = wsprintfA(line, "rows=%d pos=%d lost=%d path=%c most=%d next=%d\r\n", L.rows, L.pos, L.lost, dbg_path, dbg_most, dbg_next);
+            int n = wsprintfA(line, "rows=%d pos=%d at=%d lost=%d path=%c most=%d next=%d unaware=%d dpi=%d\r\n",
+                L.rows, L.pos, dbg_at, L.lost, dbg_path, dbg_most, dbg_next, L.unaware, L.target ? GetDpiForWindow(L.target) : 0);
             DWORD wr; WriteFile(f, line, n, &wr, NULL); CloseHandle(f);
         }
     }
@@ -996,9 +1033,21 @@ bool long_begin(void)
     L.hover = L.down = -1;
     L.on = true;
     select_target(mid);
+    L.unaware = L.target && GetDpiForWindow(L.target) == 96 && L.s > 1.f;
+    if (L.unaware && !unaware_region(&w, &h))
+        L.unaware = false;
     if (!stitch_start(w, h)) {
         long_end(false);
         return false;
+    }
+    if (L.unaware && !grab()) {
+        stitch_free();
+        L.unaware = false;
+        w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (!stitch_start(w, h)) {
+            long_end(false);
+            return false;
+        }
     }
 
     WNDCLASSW wc = {0};
